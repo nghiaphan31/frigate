@@ -852,9 +852,7 @@ cameras:
     ffmpeg:
       inputs:
         - path: rtsp://127.0.0.1:8554/vue_entree_main
-          roles: [record, audio]
-        - path: rtsp://127.0.0.1:8554/vue_entree_sub
-          roles: [detect]
+          roles: [detect, record, audio]
     live:
       streams:
         Vue entrée: vue_entree_sub
@@ -866,23 +864,25 @@ cameras:
       bounding_box: true
       crop: false
     detect:
-      width: 640
-      height: 480
+      width: 1280
+      height: 960
       fps: 10
+      min_initialized: 3
     objects:
       track: [person, face]
       filters:
         person:
-          # 2026-11-18: Calibrated from HITL CSV (19 TP, 5 FP): TP area>=3744, ratio<=0.99, conf>=0.89.
-          min_area: 1500
-          max_area: 120000
-          min_ratio: 0.3
-          max_ratio: 1.35
-          threshold: 0.65
-          min_score: 0.50
+          # 2026-11-29: Upgraded detect to 1280x960 (from 640x480 sub-stream, 4x area) and relaxed
+          # night/profile thresholds to catch fast walkers hugging the parked car or porch foliage.
+          min_area: 3200
+          max_area: 480000
+          min_ratio: 0.22
+          max_ratio: 2.00
+          threshold: 0.55
+          min_score: 0.42
         face:
           min_area: 0
-          max_area: 120000
+          max_area: 480000
           min_ratio: 0.0
           max_ratio: 5.0
           threshold: 0.50
@@ -921,21 +921,21 @@ cameras:
         coordinates: 
           0,0.764,0.089,0.68,0.126,0.648,0.324,0.676,0.328,0.715,0.259,0.997,0.001,0.997
         loitering_time: 0
-        inertia: 3
+        inertia: 2
       alley_side:
         coordinates: 0.127,0.65,0.32,0.555,0.322,0.591,0.329,0.676
         loitering_time: 0
-        inertia: 3
+        inertia: 2
       terrace_front:
         coordinates: 
           0.318,0.742,0.299,0.835,0.382,0.838,0.524,0.816,0.686,0.774,0.654,0.745,0.697,0.716,0.861,0.655,0.85,0.631,0.583,0.707,0.557,0.686,0.482,0.688,0.487,0.749,0.354,0.765
         loitering_time: 0
-        inertia: 3
+        inertia: 2
       garden_front:
         coordinates: 
           0.262,0.993,0.299,0.829,0.389,0.829,0.687,0.764,0.66,0.734,0.837,0.65,1,0.678,0.998,0.997
         loitering_time: 0
-        inertia: 3
+        inertia: 2
     review:
       alerts:
         required_zones: [alley_parking, alley_side, terrace_front, garden_front]
@@ -1038,33 +1038,44 @@ cameras:
       width: 1536
       height: 432
       fps: 10
+      min_initialized: 3
     objects:
       track: [person]
       filters:
         person:
           # iter0: physics-based — 160cm person at 15m on 1536×432 sub-stream
-          # 2026-11-18: Calibrated from HITL CSV (18 TP, 7 FP): all TPs conf>=0.81 (area>=3720), all 7 FPs conf<=0.77.
-          min_area: 1500
+          # 2026-11-29: Relaxed night IR thresholds (from 0.72/0.55/1500) to recover fast/dark-coat
+          # passages at gate/alley_parking/garden_front while keeping palm-trunk FP mask.
+          min_area: 600
           max_area: 13500
-          min_ratio: 0.5
-          max_ratio: 2.00
-          threshold: 0.72
-          min_score: 0.55
+          min_ratio: 0.35
+          max_ratio: 2.50
+          threshold: 0.58
+          min_score: 0.45
           # 2026-11-19: Masque bottom_center sur souche/tronc du palmier côté mur gauche (FP plein soleil 11:35-11:39 sans rogner l'herbe/allée)
           mask:
             - 0.275,0.430,0.345,0.430,0.345,0.495,0.275,0.495
       mask:
-        # Left neighbor driveway / right property boundary (extended bottom-left to 0,0.860 to cover remaining neighbor wedge)
-        - 0,0.860,0.227,0.885,0.285,0.224,0.641,0.29,0.655,0.245,0.743,0.305,0.741,0.295,0.819,0.943,1,0.665,0.997,0.006,0.003,0.006
+        # Left neighbor driveway / right property boundary (raised gate threshold to y=0.255 so gate entry feet aren't masked)
+        - 0,0.860,0.227,0.885,0.285,0.224,0.641,0.29,0.655,0.245,0.743,0.255,0.819,0.943,1,0.665,0.997,0.006,0.003,0.006
         - 0.245,0.75,0.335,0.75,0.335,1,0.245,1
-        - 0.41,0.25,0.49,0.25,0.49,0.46,0.41,0.46
+        - 0.41,0.24,0.49,0.24,0.49,0.39,0.41,0.39
     snapshots:
       enabled: true
     motion:
+      # 2026-11-29: Calibrated for 1536x432 night IR (global 26/30 missed dark-coat motion at gate/alley).
+      threshold: 12
+      contour_area: 15
+      improve_contrast: true
       mask:
         - 0.647,0.095,0.64,0.188,0.653,0.229,0.675,0.211,0.682,0.129,0.671,0.077
         # Top-left OSD clock (DD/MM/YYYY HH:MM:SS DAY)
         - 0,0,0.220,0,0.220,0.095,0,0.095
+        # Upper palm/tree canopy & left neighbor yard (suppresses overnight IR foliage motion flicker)
+        - 0.220,0,0.480,0,0.480,0.180,0.220,0.180
+        - 0,0.430,0.240,0.430,0.240,1,0,1
+        # Bright IR-reflective gutter/wall edges outside terrace_front
+        - 0.530,0.880,1,0.880,1,1,0.530,1
     zones:
       public_street:
         coordinates: 
@@ -1075,18 +1086,18 @@ cameras:
       terrace_front:
         coordinates: 
           0.271,0.842,0.399,0.916,0.486,0.94,0.519,0.94,0.521,1,0.425,0.995,0.344,1,0.267,0.934
-        loitering_time: 1
-        inertia: 3
+        loitering_time: 0
+        inertia: 2
       garden_front:
         coordinates: 
           0.278,0.855,0.316,0.235,0.479,0.24,0.638,0.284,0.66,0.322,0.693,0.766,0.514,0.801,0.517,0.932,0.39,0.926
-        loitering_time: 1
-        inertia: 3
+        loitering_time: 0
+        inertia: 2
       alley_parking:
         coordinates: 
           0.646,0.271,0.731,0.329,0.812,0.829,0.801,0.832,0.76,0.673,0.67,0.708,0.636,0.303
         loitering_time: 0
-        inertia: 3
+        inertia: 2
     review:
       alerts:
         required_zones: [garden_front, terrace_front, alley_parking]
