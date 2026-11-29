@@ -14,9 +14,9 @@
 #     - cuisine             (192.168.50.16, indoor — kitchen, 7×7m, 2.5m, PTZ motion-tracking)
 #
 # Two RTSP conventions in use (vendor-specific):
-#   - Outdoor Reolink: rtsp://admin:fG-56lui@<ip>:8554/h264Preview_01_*
+#   - Outdoor Reolink: rtsp://frigate_rtsp:<mot_de_passe>@<ip>:8554/h264Preview_01_*
 #     (Reolink-configured non-default RTSP port 8554 instead of 554).
-#   - Indoor Tapo:     rtsp://frigate_nghia:fG-56lui@<ip>:554/stream*
+#   - Indoor Tapo:     rtsp://frigate_rtsp:<mot_de_passe>@<ip>:554/stream*
 #     (standard TP-Link port 554, /stream1 = main, /stream2 = sub).
 #
 # Indoor Tapo notes (2026-06-03):
@@ -363,25 +363,25 @@ go2rtc:
       - stun:8555
   streams:
     allee_sur_le_cote_main:
-      - rtsp://admin:fG-56lui@192.168.50.129:8554/h264Preview_01_main
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.129:8554/h264Preview_01_main
     allee_sur_le_cote_sub:
-      - rtsp://admin:fG-56lui@192.168.50.129:8554/h264Preview_01_sub#backchannel=0
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.129:8554/h264Preview_01_sub#backchannel=0
 
     # ── Jardin arrière — Reolink RLC-810A single-lens (192.168.50.207) ─────
     # Main stream:  3840×2160  (4K UHD, used for detection + recording)
     # Sub stream:   640×360    (used for live view only)
     jardin_arriere_main:
-      - rtsp://admin:fG-56lui@192.168.50.207:8554/h264Preview_01_main
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.207:8554/h264Preview_01_main
     jardin_arriere_sub:
-      - rtsp://admin:fG-56lui@192.168.50.207:8554/h264Preview_01_sub#backchannel=0
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.207:8554/h264Preview_01_sub#backchannel=0
 
     # ── Vue entrée — Reolink Doorbell POE (192.168.50.222) ─────────────
     # Main stream:  2560×1920  (4:3, used for detection + recording)
     # Sub stream:   640×480    (4:3, used for live view only)
     vue_entree_main:
-      - rtsp://admin:fG-56lui@192.168.50.222:8554/h264Preview_01_main
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.222:8554/h264Preview_01_main
     vue_entree_sub:
-      - rtsp://admin:fG-56lui@192.168.50.222:8554/h264Preview_01_sub#backchannel=0
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.222:8554/h264Preview_01_sub#backchannel=0
 
     # ── Jardin devant — Reolink Duo 3 (192.168.50.18) ─────────────────
     # Main stream:  4096×1152  (panoramic, 3.5:1) — used for recording
@@ -389,9 +389,9 @@ go2rtc:
     # (panoramic sub for full overview; _left/_right half-crop cameras
     # are a separate concern and are NOT added in this branch)
     jardin_devant_main:
-      - rtsp://admin:fG-56lui@192.168.50.18:8554/h264Preview_01_main
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.18:8554/h264Preview_01_main
     jardin_devant_sub:
-      - rtsp://admin:fG-56lui@192.168.50.18:8554/h264Preview_01_sub#backchannel=0
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.18:8554/h264Preview_01_sub#backchannel=0
 
     # ── Piscine vue toit — Reolink Duo 3 (192.168.50.7) ────────────────
     # Main stream:  4096×1152  (panoramic, 3.5:1) — record + audio only
@@ -399,32 +399,32 @@ go2rtc:
     # (panoramic sub for full overview; _left/_right half-crop cameras
     # are a separate concern and are NOT added in this branch)
     piscine_vue_toit_main:
-      - rtsp://admin:fG-56lui@192.168.50.7:8554/h264Preview_01_main
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.7:8554/h264Preview_01_main
     piscine_vue_toit_sub:
-      - rtsp://admin:fG-56lui@192.168.50.7:8554/h264Preview_01_sub#backchannel=0
+      - rtsp://admin:{FRIGATE_RTSP_REOLINK_PASSWORD}@192.168.50.7:8554/h264Preview_01_sub#backchannel=0
 
     # ── TP-Link Tapo C210 2K indoor cameras (added 2026-06-03) ────────────
     # Standard RTSP on port 554 (/stream1 = 2304×1296 main, /stream2 = 640×360 sub).
     # Used as record + audio only; no detect role. Credentials differ from
-    # the outdoor Reolink cams (frigate_nghia / fG-56lui, Tapo account).
+    # the outdoor Reolink cams (frigate_rtsp / $FRIGATE_RTSP_TAPO_PASSWORD, Tapo account).
     # All 3 cameras have MOTION-TRACKING enabled on-device (PTZ follows
     # the person in the FOV); the RTSP endpoint stays the same, only the
     # pixel content changes as the camera moves. Recordings will show
     # whatever the lens was pointed at when motion fired.
     tapo_c210_salon_main:
-      - rtsp://frigate_nghia:fG-56lui@192.168.50.100:554/stream1
+      - rtsp://frigate_rstp:{FRIGATE_RTSP_TAPO_PASSWORD}@192.168.50.100:554/stream1
     tapo_c210_salon_sub:
-      - rtsp://frigate_nghia:fG-56lui@192.168.50.100:554/stream2
+      - rtsp://frigate_rstp:{FRIGATE_RTSP_TAPO_PASSWORD}@192.168.50.100:554/stream2
 
     tapo_c210_buro_main:
-      - rtsp://frigate_nghia:fG-56lui@192.168.50.69:554/stream1
+      - rtsp://frigate_rstp:{FRIGATE_RTSP_TAPO_PASSWORD}@192.168.50.69:554/stream1
     tapo_c210_buro_sub:
-      - rtsp://frigate_nghia:fG-56lui@192.168.50.69:554/stream2
+      - rtsp://frigate_rstp:{FRIGATE_RTSP_TAPO_PASSWORD}@192.168.50.69:554/stream2
 
     tapo_c210_cuisine_main:
-      - rtsp://frigate_nghia:fG-56lui@192.168.50.16:554/stream1
+      - rtsp://frigate_rstp:{FRIGATE_RTSP_TAPO_PASSWORD}@192.168.50.16:554/stream1
     tapo_c210_cuisine_sub:
-      - rtsp://frigate_nghia:fG-56lui@192.168.50.16:554/stream2
+      - rtsp://frigate_rstp:{FRIGATE_RTSP_TAPO_PASSWORD}@192.168.50.16:554/stream2
 
 cameras:
 
@@ -434,7 +434,7 @@ cameras:
   # HARDWARE
   #   Model:    Reolink Duo 3 Wi-Fi/ETH (dual-lens 4K panoramic)
   #   IP:       192.168.50.129
-  #   RTSP:     admin:fG-56lui@192.168.50.129:8554
+  #   RTSP:     frigate_rtsp:<mot_de_passe>@192.168.50.129:8554
   #   Location: Allée côté — driveway side view, covers gate + approach
   #
   # MOUNT GEOMETRY
@@ -574,7 +574,7 @@ cameras:
   # HARDWARE
   #   Model:    Reolink RLC-810A (4.0 mm fixed lens, single-sensor 4K bullet)
   #   IP:       192.168.50.207
-  #   RTSP:     admin:fG-56lui@192.168.50.207:8554
+  #   RTSP:     frigate_rtsp:<mot_de_passe>@192.168.50.207:8554
   #   Location: Jardin arrière — rear garden, north-facing, covers play
   #             area + shed
   #
@@ -782,7 +782,7 @@ cameras:
   # HARDWARE
   #   Model:    Reolink Doorbell POE (1/2.7" CMOS, 5 MP, 4:3 aspect)
   #   IP:       192.168.50.222
-  #   RTSP:     admin:fG-56lui@192.168.50.222:8554
+  #   RTSP:     frigate_rtsp:<mot_de_passe>@192.168.50.222:8554
   #   Location: Front door / entry walkway — eye-level view of visitors
   #
   # MOUNT GEOMETRY
@@ -948,7 +948,7 @@ cameras:
   # HARDWARE
   #   Model:    Reolink Duo 3 Wi-Fi/ETH (dual-lens 4K panoramic)
   #   IP:       192.168.50.18
-  #   RTSP:     admin:fG-56lui@192.168.50.18:8554
+  #   RTSP:     frigate_rtsp:<mot_de_passe>@192.168.50.18:8554
   #   Location: Jardin devant — front garden, full panoramic overview
   #
   # MOUNT GEOMETRY
@@ -1110,7 +1110,7 @@ cameras:
   # HARDWARE
   #   Model:    Reolink Duo 3 Wi-Fi/ETH (dual-lens 4K panoramic)
   #   IP:       192.168.50.7
-  #   RTSP:     admin:fG-56lui@192.168.50.7:8554
+  #   RTSP:     frigate_rtsp:<mot_de_passe>@192.168.50.7:8554
   #   Location: Piscine vue toit — pool rooftop, looking south over
   #             the pool and rear garden
   #
@@ -1378,7 +1378,7 @@ cameras:
   #             3.83 mm fixed lens, motorised pan (360°) + tilt (114°),
   #             built-in mic, IR LED for night vision, microSD slot.
   #   IP:       192.168.50.70
-  #   RTSP:     frigate_nghia:fG-56lui@192.168.50.70:554  (standard TP-Link port)
+  #   RTSP:     frigate_rtsp:<mot_de_passe>@192.168.50.70:554  (standard TP-Link port)
   #   Location: Indoor — office / study (buro)
   #
   # ROOM GEOMETRY  (motion-tracking is ON; the static values below are the
@@ -1449,7 +1449,7 @@ cameras:
   #             3.83 mm fixed lens, motorised pan (360°) + tilt (114°),
   #             built-in mic, IR LED for night vision, microSD slot.
   #   IP:       192.168.50.16
-  #   RTSP:     frigate_nghia:fG-56lui@192.168.50.16:554  (standard TP-Link port)
+  #   RTSP:     frigate_rtsp:<mot_de_passe>@192.168.50.16:554  (standard TP-Link port)
   #   Location: Indoor — kitchen (cuisine)
   #
   # ROOM GEOMETRY  (motion-tracking is ON; the static values below are the
