@@ -215,7 +215,7 @@ flowchart TD
 | **Who** | Hardware H.264 encoder on the **Reolink Duo 3 Wi-Fi/ETH** |
 | **Where** | Physical camera, IP `192.168.50.129`, RTSP port `8554` |
 | **When** | Always on (independent of host) |
-| **What** | H.264 video, two streams: `main` (4096×1152) and `sub` (1536×432). Auth: `admin:fG-56lui`. |
+| **What** | H.264 video, two streams: `main` (4096×1152) and `sub` (1536×432). Auth: `frigate_rtsp:<mot_de_passe>`. |
 | **Why** | Source of all video data. The camera's embedded web UI controls exposure, IR, and motion regions — Frigate does not configure these. |
 | **Failure** | If unreachable, go2rtc retries with exponential backoff; Frigate logs `rtsp_reader: failed to connect` and the camera goes into a "disabled" state until reconnect. |
 
@@ -227,7 +227,7 @@ flowchart TD
 | **Where** | Inside the container, listening on `127.0.0.1:8554` (RTSP), `0.0.0.0:8555` (WebRTC), `0.0.0.0:1984` (API/UI). Since `network_mode: host`, all are reachable on the host. |
 | **When** | Started early in Frigate's init, after config load and before any camera capture begins |
 | **What** | Maintains **one TCP RTSP upstream connection** to the camera per `go2rtc.streams` entry, then **serves any number of downstream clients** (capture ffmpeg, browser WebRTC) without re-connecting upstream. |
-| **Config** | [`go2rtc:`](config.yml) in [config.yml](config.yml) — `webrtc.candidates: [192.168.50.150:8555, stun:8555]` for ICE, `streams.allee_sur_le_cote_sub: [rtsp://admin:fG-56lui@…/h264Preview_01_sub]` |
+| **Config** | [`go2rtc:`](config.yml) in [config.yml](config.yml) — `webrtc.candidates: [192.168.50.150:8555, stun:8555]` for ICE, `streams.allee_sur_le_cote_sub: [rtsp://frigate_rtsp:<mot_de_passe>@…/h264Preview_01_sub]` |
 | **Why** | (1) Reuses one upstream connection (lower camera load). (2) Translates RTSP → MSE / WebRTC for browsers. (3) Standardises the path Frigate uses (`rtsp://127.0.0.1:8554/<name>`). |
 | **WebRTC** | WebRTC achieves sub-200 ms latency (vs ~1 s for MSE). The `192.168.50.150:8555` candidate is the Calypso LAN IP; `stun:8555` is the STUN discovery for external clients. |
 
