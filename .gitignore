@@ -65,3 +65,10 @@ tests/__pycache__/
 # Studio automated backups
 config.yml.bak.*
 *.bak.*
+
+# ============================================================================
+# FRIGATE SQLITE DATABASE — live runtime state, persisted on local NVMe SSD.
+# ============================================================================
+# Mounted at /config/db in docker-compose.calypso.yml (database.path in
+# config.yml). Must never be committed to git.
+db/

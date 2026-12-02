@@ -143,7 +143,7 @@ These libs are bind-mounted into the container as `/trt-libs:ro` and registered 
 ### 2.8 Disk space
 
 ```bash
-df -h . | tail -1                # ./trt-cache + .env + config.yml, expect ≥ 1 GB free
+df -h . | tail -1                # ./db + ./trt-cache + .env + config.yml, expect ≥ 1 GB free
 df -h "${FRIGATE_MEDIA_PATH:-/mnt/storage/media/video_archive/frigate_calypso}" | tail -1
                                   # Storage, expect ≥ 20 GB free for 1-day motion retention
 ```

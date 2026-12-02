@@ -29,6 +29,7 @@ services:
       start_period: 60s
     volumes:
       - ./config.yml:/config/config.yml
+      - ./db:/config/db                  # SQLite DB (frigate.db*) on local NVMe — survives container recreation
       - ${FRIGATE_MEDIA_PATH:-/mnt/storage/media/video_archive/frigate_calypso}:/media/frigate
       - ./trt-cache:/config/model_cache  # TRT engine cache — persists across recreations (~65s build on first run)
       - ./trt-libs:/trt-libs:ro          # TRT 10.9.0 runtime libs for SM 120 (Blackwell GB206) support

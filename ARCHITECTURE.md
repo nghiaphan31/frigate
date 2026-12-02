@@ -458,12 +458,14 @@ For the init pattern rationale (why a stage-2 hook, not a `command:` override), 
 | `cameras.<name>` | Per-camera ffmpeg/live/detect/objects/zones/review/mqtt |
 | `version` | Frigate schema version |
 | `semantic_search` | Embedding model + reindex policy |
+| `database` | Persistent SQLite DB path (`/config/db/frigate.db`) |
 
 ### 6.2 Path / port reference
 
 | Path / port | Container | Host | Purpose |
 |---|---|---|---|
 | `/config/config.yml` | read-only mount | `./config.yml` | Frigate config |
+| `/config/db` | rw | `./db` | Persistent SQLite DB (`frigate.db*` on NVMe) |
 | `/media/frigate` | rw | `$FRIGATE_MEDIA_PATH` | Recordings + snapshots + debug |
 | `/config/model_cache` | rw | `./trt-cache` | TRT engine + plus model + Jina model |
 | `/trt-libs` | ro | `./trt-libs` | TRT 10.9.0 runtime libs |

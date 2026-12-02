@@ -1528,3 +1528,13 @@ semantic_search:
   enabled: true
   reindex: false
   model_size: small
+
+# ----------------------------------------------------------------------------
+# database — persistent SQLite path on local NVMe (survives down/up recovery)
+# ----------------------------------------------------------------------------
+# Stored in /config/db (bind-mounted to ./db on Calypso's NVMe SSD) rather
+# than the container's ephemeral /config layer or the NAS media pool.
+# Prevents watchdog `docker compose down/up` recoveries from wiping events.
+# ----------------------------------------------------------------------------
+database:
+  path: /config/db/frigate.db
