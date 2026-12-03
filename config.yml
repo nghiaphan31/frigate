@@ -1056,8 +1056,8 @@ cameras:
           mask:
             - 0.275,0.430,0.345,0.430,0.345,0.495,0.275,0.495
       mask:
-        # Left neighbor driveway / right property boundary (raised gate threshold to y=0.255 so gate entry feet aren't masked)
-        - 0,0.860,0.227,0.885,0.285,0.224,0.641,0.29,0.655,0.245,0.743,0.255,0.819,0.943,1,0.665,0.997,0.006,0.003,0.006
+        # Left neighbor driveway / right property boundary (opened street window in front of gate: y=0.058..0.126, x=0.636..0.741)
+        - 0,0.86,0.227,0.885,0.285,0.224,0.636,0.285,0.67,0.058,0.741,0.126,0.819,0.943,1,0.665,0.997,0.006,0.003,0.006
         - 0.245,0.75,0.335,0.75,0.335,1,0.245,1
         - 0.41,0.24,0.49,0.24,0.49,0.39,0.41,0.39
     snapshots:
