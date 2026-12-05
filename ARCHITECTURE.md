@@ -227,9 +227,9 @@ flowchart TD
 | **Where** | Inside the container, listening on `127.0.0.1:8554` (RTSP), `0.0.0.0:8555` (WebRTC), `0.0.0.0:1984` (API/UI). Since `network_mode: host`, all are reachable on the host. |
 | **When** | Started early in Frigate's init, after config load and before any camera capture begins |
 | **What** | Maintains **one TCP RTSP upstream connection** to the camera per `go2rtc.streams` entry, then **serves any number of downstream clients** (capture ffmpeg, browser WebRTC) without re-connecting upstream. |
-| **Config** | [`go2rtc:`](config.yml) in [config.yml](config.yml) — `webrtc.candidates: [192.168.50.150:8555, stun:8555]` for ICE, `streams.allee_sur_le_cote_sub: [rtsp://frigate_rtsp:<mot_de_passe>@…/h264Preview_01_sub]` |
+| **Config** | [`go2rtc:`](config.yml) in [config.yml](config.yml) — `webrtc.candidates: [192.168.50.12:8555, 100.101.142.79:8555, stun:8555]` for ICE, `streams.allee_sur_le_cote_sub: [rtsp://frigate_rtsp:<mot_de_passe>@…/h264Preview_01_sub]` |
 | **Why** | (1) Reuses one upstream connection (lower camera load). (2) Translates RTSP → MSE / WebRTC for browsers. (3) Standardises the path Frigate uses (`rtsp://127.0.0.1:8554/<name>`). |
-| **WebRTC** | WebRTC achieves sub-200 ms latency (vs ~1 s for MSE). The `192.168.50.150:8555` candidate is the Calypso LAN IP; `stun:8555` is the STUN discovery for external clients. |
+| **WebRTC** | WebRTC achieves sub-200 ms latency (vs ~1 s for MSE). `192.168.50.12:8555` is the Calypso LAN IP, `100.101.142.79:8555` is the Calypso Tailscale IP, and `stun:8555` is the STUN discovery fallback for external clients. |
 
 ### 4.3 Capture ffmpeg (per camera, per role)
 

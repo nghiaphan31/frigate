@@ -334,9 +334,10 @@ audio:
 # go2rtc — internal re-streamer (see ARCHITECTURE.md §4.2)
 # ----------------------------------------------------------------------------
 # webrtc.candidates: the WebRTC ICE candidates go2rtc advertises
-#   to the browser. The Tailscale IP (192.168.50.150) is the
-#   primary, so browser live-view works from any Tailscale node
-#   without STUN/TURN. "stun:8555" is a fallback for off-Tailscale
+#   to the browser. Both Calypso's LAN IP (192.168.50.12) and
+#   Tailscale IP (100.101.142.79) are advertised directly so
+#   browser live-view works on LAN and over Tailscale without
+#   STUN/TURN. "stun:8555" is a fallback for off-Tailscale
 #   browsers.
 # streams.allee_sur_le_cote_sub: the RTSP URL the allee camera's
 #   ffmpeg inputs (in the cameras block below) read from. The
@@ -359,7 +360,8 @@ audio:
 go2rtc:
   webrtc:
     candidates:
-      - 192.168.50.150:8555
+      - 192.168.50.12:8555
+      - 100.101.142.79:8555
       - stun:8555
   streams:
     allee_sur_le_cote_main:
