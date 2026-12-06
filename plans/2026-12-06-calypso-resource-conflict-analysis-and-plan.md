@@ -1,186 +1,333 @@
-# Calypso Resource Conflict Audit & Architectural Mitigation Plan
+# Plan Verrouillé d'Isolation des Ressources Calypso (Priorité Absolue Frigate NVR)
 
-> [!IMPORTANT]
-> **Design Principle:** **Frigate NVR is Tier-0 (Home Security).** It must never lose frames, recordings, or live view due to background indexing, backups, scrubs, or memory leaks in CAS, Immich, or ancillary tools.
-
----
-
-## 1. Executive Summary & Overnight Proof (2026-12-06 `00:35 – 09:00`)
-
-Code audits across all Calypso repositories (`frigate`, `CAS_Management`, `CAS_Production`, `calypso-nas`, `amazon-photos-downloader`, `anonymization-tools`, `bank_scraper`, `split-flap-tv`) combined with live telemetry revealed **six compounding architectural defects**—not a single transient hiccup:
-
-1. **10× Overnight OOM Kill Loop in `cas-core`:** Between `00:48` and `07:31`, `cas_visual_worker.py` leaked/grew to **`10.7–14.7 GiB` RSS** every ~40 minutes, exhausted all `31 GiB` RAM + `8 GiB` swap (`1.3 MiB` free), got OOM-killed 10 times (also killing `amazon-photos-session-refresher.service` at `00:48:13`), and was immediately respawned by `supervisord`. **Frigate has `OomScoreAdj=0` and `Memory=0`**, leaving it exposed to OOM kills.
-2. **4-Way Sunday Morning RAID6 Storm (`09:02`):** `calypso-cold-backup.service` (`05:30`, `2.7–8.5 GiB` RSS), `mdcheck_start.service` (`07:59`, 6h RAID6 scrub), `cas-lsh.service` (`03:32`, 5.5h+ in `D`-state), and `cas-graph-reduce.service` (`04:30`, 4.5h+ in `D`-state, `2.75 GiB` RSS) were all hammering `/mnt/storage` (`md127` RAID6 Btrfs at **86% full**) simultaneously with Frigate (`PSI IO full avg300 = 48.54%`, `cas-core` cumulative reads = **`363 GB`**).
-3. **Btrfs CoW + `btrbk` Snapshot Amplification:** `btrbk.conf` snapshots **all** of `/mnt/storage` daily (`7d 4w 3m` ≈ 14 snapshots), including `/mnt/storage/media/video_archive/frigate_calypso` (pinning deleted 1-day Frigate segments for up to 3 months!) and `/mnt/storage/vault/index/*.db` (causing severe Btrfs CoW fragmentation on SQLite writes). Neither directory has `+C` (NOCOW).
-4. **All Existing I/O Throttling Is Silently Ineffective:**
-   - `sd[a-e]` use **`[mq-deadline]`** (`bfq` is not loaded) → every `IOSchedulingClass=idle`, `IOWeight=10`, `ionice -c 3`, and `btrfs scrub -c 3` is silently ignored by the kernel.
-   - `project_pipeline.sh`, `cas-ingest`, and `cas-ocr-reconcile` delegate via `docker exec cas-core ...`, escaping their host systemd `io-throttle.conf` cgroup.
-   - `frigate-stack.service` (`Nice=-10`) is `Type=oneshot`, so `Nice` does not propagate to Docker containers.
-5. **Continuous 5-Second Full-Vault Scans & 9× Sidecar Re-Reads:** Both `cas_visual_worker.py` and `cas_docling_worker.py` walk the entire Btrfs vault (`root.glob("*/*")`) every **5 seconds**; `cas_pivot_tree_builder.py` re-reads every `<h64>.json` **8–9 times** per run every 30 min; `ocr_reconcile.py` unconditionally triggers full-vault `backfill_all()` for both workers.
-6. **Watchdog & Sentinel Defects:** `calypso-sentinel` publishes the wrong MQTT prefix for Frigate's storage circuit breaker (`frigate/...` instead of `calypso_frigate/...`), auto-restarts the crash-looping `cas-immich-server` every 300s (`253%` CPU), and can trigger an immediate host reboot on a single 3s `nvidia-smi` timeout (`gpu_fatal_strikes` never checked).
+> **Statut :** VERROUILLÉ POUR EXÉCUTION (Zéro ambiguïté)
+> **Date :** 2026-12-06
+> **Cible :** Serveur **Calypso** (`192.168.50.12` / Tailscale `100.101.142.79` — Ryzen 7 5800X, 31.27 GiB RAM, 8 GiB swap, RTX 5060 Ti 16 GiB, NVMe 468 GiB [184 GiB libres], RAID6 Btrfs `md127` 15 TiB [86% plein, 2.1 TiB libres], WD USB 20 TiB `/mnt/wd_backup`).
+> **Principe Directeur :** **Frigate NVR est Tier-0 (Sécurité Domicile).** Aucune tâche CAS, Immich, backup ou scrub ne doit pouvoir provoquer un OOM-kill de Frigate, un blocage `btrfs-transaction > 120s`, ou une coupure des flux/enregistrements.
 
 ---
 
-## 2. Current Resource Contention Topology
+## 1. Contrat d'Exécution pour l'Agent (Règles Inviolables)
 
-```mermaid
-flowchart TD
-    subgraph NVMe["NVMe 468 GB (/dev/nvme0n1p2, 59% used, 184 GB free)"]
-        FRIG_DB["Frigate SQLite DB (22 MB)"]
-        SWAP["/swap.img (8 GB — 100% FULL)"]
-        HOT["/srv/hot (Immich DB/Redis/Thumbs, CAS Locks/Spool)"]
-        DOCKER["/var/lib/docker (overlay2 + split-flap-tv)"]
-    end
-
-    subgraph RAID6["RAID6 Btrfs 15 TB (/dev/md127 → /mnt/storage, 86% used, mq-deadline)"]
-        FRIG_MEDIA["Frigate Recordings (Tier-0 P0)"]
-        CAS_IDX["CAS SQLite DBs (search_index, vector_index, health)"]
-        CAS_VAULT["CAS Vault (cas/, ledger/)"]
-        RESTIC["Restic Backups (/mnt/storage/backups)"]
-        BTRBK["btrbk Daily Snapshots (7d 4w 3m — pins ALL above)"]
-    end
-
-    subgraph USB["External USB 20 TB (/dev/sde1 → /mnt/wd_backup)"]
-        COLD["calypso-cold-backup rsync (10-12h, up to 10 GB RAM)"]
-    end
-
-    FRIG["Frigate (8.6 GB RAM, 5.8 GB VRAM, OomScoreAdj=0)"] --> FRIG_MEDIA
-    FRIG --> FRIG_DB
-    CAS_VIS["cas_visual_worker (10-14.7 GB OOM loop, 5s glob)"] --> CAS_VAULT
-    CAS_DOC["cas_docling_worker (5s glob, races visual)"] --> CAS_VAULT
-    CAS_PIV["cas_pivot_tree_builder (2.7-3.4 GB, 9x reads)"] --> CAS_VAULT
-    CAS_PIV --> CAS_IDX
-    CAS_BATCH["cas-lsh / graph-reduce / ocr-reconcile / hdbscan"] --> CAS_VAULT
-    CAS_BATCH --> CAS_IDX
-    MDCHECK["mdcheck_start / continue (6h/day RAID6 scrub)"] --> RAID6
-    BTRFS_SCRUB["calypso-btrfs-scrub (15th 03:00)"] --> RAID6
-    COLD_SVC["calypso-cold-backup (Sun 05:30)"] --> CAS_VAULT
-    COLD_SVC --> COLD
-```
+1. **Isolation stricte des dépôts Git (`GEMINI.md` §4) :** Chaque dépôt a sa propre branche dédiée et ses propres commits atomiques. Ne jamais mélanger deux dépôts dans un commit.
+   - `frigate` (`/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate`) → branche `refactor/frigate-tier0-hardening`
+   - `CAS_Management` (`/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Management`) → branche `refactor/cas-oom-io-isolation`
+   - `CAS_Production` (`/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production`) → **NE PAS éditer directement en detached HEAD**. Appliquer les modifications dans `CAS_Management`, committer + pousser, puis synchroniser `CAS_Production` (`git fetch origin && git checkout origin/refactor/cas-oom-io-isolation`) **en préservant impérativement `CAS_Production/.env`**.
+   - `calypso-nas` (`/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/calypso-nas`) → réutiliser la branche existante `fix/cold-backup-io-throttle` (ou créer `refactor/calypso-io-schedule-isolation` depuis `fix/cold-backup-io-throttle`).
+2. **Cycle Atomique Obligatoire (`GEMINI.md` §7) :** Pour chaque tâche `Tx.y` : **Implémentation → Test & Validation → Documentation synchrone → Commit sémantique → Push**. Interdiction de passer à `Tx.(y+1)` si la validation de `Tx.y` échoue.
+3. **Frontière de Privilèges (`sudo`) :**
+   - `[USER]` : aucun `sudo` requis (édition fichiers, `docker`, `git`, `ionice`/`renice` UID 1000).
+   - `[NOPASSWD]` : couvert par `/etc/sudoers.d/nghia-phan-*` (`systemctl {start,stop,restart,status,enable,disable,reset-failed} cas-*`, `systemctl daemon-reload`, `systemctl restart frigate-stack.service`, `systemctl restart calypso-sentinel.service`, `install -m 0644 * /etc/systemd/system/*`, `install -m 0755 * /usr/local/bin/*`, `pkill *`).
+   - `[SUDO_INTERACTIVE]` : **non couvert par NOPASSWD** (`/etc/sysctl.d/*`, `/etc/modules-load.d/*`, `/etc/udev/rules.d/*`, `/etc/fstab`, `/etc/btrbk/btrbk.conf`, `/etc/smartd.conf`, `modprobe bfq`, `btrfs subvolume create`, `chattr +C`, `systemctl edit mdcheck_*`). Pour ces étapes, l'agent génère les fichiers/scripts idempotents dans `calypso-nas/system/`, vérifie leur syntaxe, puis **demande à l'opérateur d'exécuter le script d'installation root unique** (aucun contournement de permission).
+4. **Invariants de Santé Frigate (Pre-flight & Post-flight après chaque phase) :**
+   ```bash
+   curl -sf http://127.0.0.1:5000/api/stats | jq -e '
+     (.detectors.onnx1.pid > 0) and
+     (.detectors.onnx1.inference_speed < 25) and
+     ([.cameras[] | select(.camera_fps < 5)] | length == 0)
+   '
+   ```
+   Toute régression de cet invariant impose un **rollback immédiat** de la tâche courante.
 
 ---
 
-## 3. Verified Conflict Matrix (Code-Level Findings)
+## 2. Diagnostic Factuel Verrouillé (Preuves Live 2026-12-06)
 
-### A. Memory, Swap & OOM Conflicts (31.27 GiB RAM + 8 GiB Swap)
+- **Fuite OOM 10×/nuit :** `cas_visual_worker.py` a été OOM-killed 10 fois entre `00:48` et `07:31` à `10.7–14.7 GiB` RSS (ONNX Runtime CPU BFCArena non borné dans `cas_scene_ocr.py:390` sur images 4K `3840px` + `reverse_geocoder` `mode=2` forkant 16 workers dans `cas_geocoding.py:216` + `Image.open()` non fermé/non redimensionné dans `cas_barcode_scanner.py:108` + zéro `gc.collect()`/`malloc_trim(0)` + `autorestart=true` dans `supervisord.conf:333-352`).
+- **Sensationnel blocage RAID6 Btrfs (`PSI IO full avg300 = 48.54%`) :**
+  - `sd[a-e]` utilisent `[mq-deadline]` alors que le module **`/lib/modules/6.17.0-35-generic/kernel/block/bfq.ko.zst` est présent** → sous `mq-deadline`, tous les `IOSchedulingClass=idle`, `IOWeight=10`, `ionice -c 3` et `btrfs scrub -c 3` sont silencieusement ignorés.
+  - `btrbk.conf` snapshotte tout `/mnt/storage` (`7d 4w 3m` ≈ 14 snapshots), incluant `/mnt/storage/media/video_archive/frigate_calypso` (`85 GiB`) et `/mnt/storage/vault/index` (`2.4 GiB`), bloquant la libération d'espace Frigate pendant 3 mois et fragmentant SQLite en CoW.
+  - `cas_visual_worker.py:551` et `cas_docling_worker.py:589` parcourent tout `/mnt/storage/vault/cas/*/*` toutes les **5 secondes** ; `cas_pivot_tree_builder.py:1231` relit chaque `<h64>.json` **8–9 fois** par run toutes les 30 min ; `ocr_reconcile.py:474-486` lance un `backfill_all()` complet sans curseur ni lock.
+  - `project_pipeline.sh:43-60` fait `docker exec cas-core ...`, échappant au cgroup `io-throttle.conf` de `cas-project.service`.
+- **Collisions de planning :** 8 jobs lourds empilés entre `03:00` et `05:30` chaque nuit + tempête du dimanche (`cas-hdbscan`, `e2scrub_all`, `calypso-prune`, `cas-immich-value-check` [bug double-trigger quotidien], `calypso-cold-backup` [12h, pic `8.5–10.1 GiB` RAM], `mdcheck_start` [1er Dim `RandomizedDelaySec=24h`, 6h/j]).
+- **Bugs Sentinel / Watchdog / Immich :**
+  - `calypso-sentinel:655-663` publie `frigate/{cam}/recordings/set` au lieu de `calypso_frigate/{cam}/recordings/set`.
+  - `calypso-sentinel:795-797` n'incrémente/ne vérifie jamais `gpu_fatal_strikes` avant `/sbin/reboot`.
+  - `calypso-sentinel:627` oublie `cas-docling-worker` lors du soft-stop VRAM.
+  - `frigate/gpu/gpu-throttle.sh:22-66` teste `MIN_FPS_INT` (jamais défini) au lieu de `MIN_FPS`.
+  - `frigate/frigate-cleanup.sh:309` supprime tous les snapshots > 1j malgré la rétention 30j prévue L301–306.
+  - `cas-immich-server` boucle sur `EROFS` (`/data/upload:ro` intentionnel `9bceef7` vs check d'écriture Immich v3) et `calypso-sentinel:442-499` le redémarre toutes les 300s (`253%` CPU).
 
-| Component | Exact Code Location | Root Cause & Measured Impact |
+---
+
+## 3. Décisions Architecturales Verrouillées
+
+| Sujet | Décision Verrouillée | Justification |
 | :--- | :--- | :--- |
-| **`cas_visual_worker.py`** | [cas_scene_ocr.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_scene_ocr.py#L56-L391), [cas_geocoding.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_geocoding.py#L216), [cas_barcode_scanner.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_barcode_scanner.py#L108-L148), [cas_visual_worker.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_visual_worker.py#L545-L565) | Uncapped ONNX Runtime CPU BFCArena on 4K images + `rg.search()` defaulting to `mode=2` (16-process fork bomb) + unclosed/unscaled PIL handles + uncapped `warpPerspective` + zero `gc.collect()`/`malloc_trim(0)` + `autorestart=true` in [supervisord.conf](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/docker/cas-core/supervisord.conf#L333-L352). **10× OOM kills at 10.7–14.7 GiB RSS overnight.** |
-| **`cas_vector_worker.py`** | [cas_vector_worker.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_vector_worker.py#L518-L637), [cas_vector_models.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_vector_models.py#L125-L820) | Buffers 64 full-res PIL images or `64×16=1024` video frames with zero per-batch `gc.collect()` or `torch.cuda.empty_cache()`. Currently `1.74 GiB` RSS + `2.94 GiB` swap + `2.08 GiB` VRAM. |
-| **`cas_pivot_tree_builder.py`** | [cas_pivot_tree_builder.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_pivot_tree_builder.py#L713-L722) | `By-Email-Thread` loads **all** parsed `<h64>.json` dicts into RAM simultaneously (`2.62–3.37 GiB` RSS). |
-| **`calypso-cold-backup.service`** | [calypso-cold-backup.service](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/calypso-nas/system/calypso-cold-backup.service#L1-L24) | `rsync` file-list over `/mnt/storage/vault/cas/` peaks at **`8.5–10.1 GiB` RSS** with no `MemoryMax`. |
-| **Zero Container Limits** | [docker-compose.cas.yml](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Management/docker-compose.cas.yml#L41-L247), [docker-compose.immich.yml](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/docker-compose.immich.yml#L35-L305), [docker-compose.calypso.yml](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/docker-compose.calypso.yml#L1-L51) | **None** of `frigate`, `cas-core`, or `cas-immich-*` set `mem_limit`, `mem_reservation`, or `oom_score_adj`. Frigate (`8.57 GiB` RSS) sits at `OomScoreAdj=0`. |
-| **Idle Ancillary RAM** | [presidio_engine.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/anonymization-tools/anonymizer/core/presidio_engine.py#L25-L36), [chrome_session_daemon.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/amazon-photos-downloader/scripts/chrome_session_daemon.py#L45-L57) | Two `anonymization-tools` processes permanently hold `~1.24 GiB` RSS + `2.85 GiB` swap (spaCy `fr_core_news_md` loaded twice); `amazon-photos-session-refresher` pins a persistent headless Chrome (`~580 MiB` RSS) even with no active downloads. |
-| **Kernel VM Defaults** | Host `/proc/sys/vm/*` | `vm.swappiness=60`, `vm.dirty_ratio=20`, `vm.dirty_background_ratio=10` allow **3.1–6.2 GiB** of dirty pages to pile up before sudden multi-minute flush stalls to RAID6 HDDs. |
-
-### B. Disk, Btrfs & Scheduler Conflicts
-
-| Issue | Exact Location | Technical Impact |
-| :--- | :--- | :--- |
-| **`btrbk` snapshots Frigate & SQLite** | [btrbk.conf](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/calypso-nas/system/btrbk.conf#L13-L22) | Snapshots all of `/mnt/storage` (`7d 4w 3m`). Pins deleted Frigate motion clips for months (driving disk to 86%) and forces CoW fragmentation on SQLite DBs. |
-| **CAS SQLite DBs on Btrfs RAID6** | `CAS_Production/.env` (`INDEXES_DIR=${VAULT_ROOT}/index`), [cas_pivot_tree_builder.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_pivot_tree_builder.py#L555-L558), [cas_pivot_tree_builder.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_pivot_tree_builder.py#L1210-L1218) | Random 16 KB SQLite writes (`search_index.db`, `vector_index.db`, `health_index.db`) on CoW Btrfs RAID6 without `+C` (NOCOW) or `PRAGMA wal_checkpoint(TRUNCATE)`. Full `DELETE` + rewrite of all 11 pivot trees every 30 min. |
-| **5s Full-Vault Scans & Races** | [cas_visual_worker.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_visual_worker.py#L56-L96), [cas_visual_worker.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_visual_worker.py#L551-L564), [cas_docling_worker.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_docling_worker.py#L589-L605), [ocr_reconcile.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/ocr_reconcile.py#L474-L486) | Two daemons glob `/mnt/storage/vault/cas/*/*` every 5s; `cas_visual_worker` runs `Image.open()` on non-images; `cas_docling_worker` races on `.docling.md` and leaks FDs (L59); `ocr_reconcile.py` runs unthrottled `backfill_all()` for both. |
-| **Broken I/O Throttling** | `/sys/block/sd[a-e]/queue/scheduler`, [project_pipeline.sh](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/project_pipeline.sh#L43-L60), [frigate-stack.service](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/frigate-stack.service#L17) | `mq-deadline` ignores `ionice`/`IOSchedulingClass`/`IOWeight`; `docker exec` escapes host `io-throttle.conf` cgroups; `Type=oneshot` `Nice=-10` does not apply to Docker containers. |
-| **`frigate-cleanup.sh` Unthrottled + Bug** | [frigate-cleanup.sh](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/frigate-cleanup.sh#L77-L80), [frigate-cleanup.sh](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/frigate-cleanup.sh#L286-L316) | Runs at `03:17` daily with no `ionice`/`nice` (86% > 75% gate trips every night). Line 309 `prune_by_age 1 "$NAS_DIR/snapshots"` wipes person snapshots >1d old, overriding lines 301–306 (30d). |
-| **Unthrottled Restic & RAID6 Scrub** | `/etc/systemd/system/calypso-backup.service`, `/etc/systemd/system/calypso-prune.service`, `/lib/systemd/system/mdcheck_start.timer`, `/sys/block/md127/md/*` | Restic backup (`05:00`) & prune (`Sun 04:00`) have zero CPU/IO/RAM limits; `mdcheck_start` has `RandomizedDelaySec=24h` + `sync_speed_max=200000` + `stripe_cache_size=256`. |
-
-### C. Sentinel, Watchdog & Immich Bugs
-
-| Component | Exact Location | Defect |
-| :--- | :--- | :--- |
-| **`calypso-sentinel` MQTT prefix** | [calypso-sentinel](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/gpu/calypso-sentinel#L655-L663) vs [config.yml](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/config.yml#L86) | Publishes `frigate/{cam}/recordings/set` instead of `calypso_frigate/{cam}/recordings/set` — storage circuit breaker silently fails. |
-| **`calypso-sentinel` GPU reboot hair-trigger** | `/usr/local/bin/calypso-sentinel` L106, L795–797 | `gpu_fatal_strikes` is never incremented/checked; a single 3s `nvidia-smi` timeout under heavy I/O/swap can trigger `/sbin/reboot`. |
-| **`calypso-sentinel` VRAM breaker gap** | [calypso-sentinel](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/gpu/calypso-sentinel#L45-L646) | Stops `cas-visual-worker` & `cas-vector-worker` on low VRAM, omits `cas-docling-worker` (which holds ~900 MiB VRAM). |
-| **`gpu-throttle.sh` dead code** | [gpu-throttle.sh](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/gpu/gpu-throttle.sh#L22-L66) | Sets `MIN_FPS` (L22) but tests undefined `MIN_FPS_INT` (L43), exiting immediately every run. |
-| **`cas-immich-server` crash loop** | [docker-compose.immich.yml](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/docker-compose.immich.yml#L207-L262) (`9bceef7`) + `calypso-sentinel` L442–499 | Floating `:release` tag pulled Immich v3, whose `StorageService.verifyWriteAccess()` crashes on `/data/upload:ro` (`EROFS`). Sentinel auto-restarts it every 300s (`253%` CPU). |
+| **Emplacement Enregistrements Frigate (`85 GiB`)** | Restent sur `/mnt/storage` dans un **nouveau sous-volume Btrfs dédié `@frigate` (`chattr +C` NOCOW)** exclu de `btrbk.conf`. | `85 GiB` sur le NVMe (`184 GiB` libres) saturerait `/`. Un sous-volume `@frigate` NOCOW hors `btrbk` supprime l'ancrage 3 mois et la fragmentation CoW sans consommer de NVMe. |
+| **Emplacement Index SQLite CAS (`2.4 GiB`)** | Déplacés sur NVMe : **`/srv/hot/cas_indexes`** + sauvegarde quotidienne `.backup` vers `/mnt/storage/vault/index_backup/`. | `2.4 GiB` représente `1.3%` de l'espace NVMe libre (`184 GiB`) et supprime 100% des écritures aléatoires 16 Ko CoW sur RAID6. |
+| **Ordonnanceur Disque HDD** | Activer **`bfq`** sur `sd[a-e]` (module `bfq.ko.zst` confirmé présent) **+** limites cgroup v2 `IOReadBandwidthMax`/`IOWriteBandwidthMax` + `rsync --bwlimit=25000`. | Double défense : `bfq` rend `IOWeight`/`IOSchedulingClass=idle` effectifs, et `io.max`/`--bwlimit` garantit un plafond dur. |
+| **Immich (`cas-immich-server`)** | **Maintenu arrêté et exclu de l'auto-restart Sentinel** pendant les Phases 0–3. Aucune modification de `/data/upload:ro` sans validation explicite en Phase 4b. | Préserve le verrou anti-upload Niveau 4 (`9bceef7`) tout en stoppant immédiatement le crash-loop `253%` CPU. |
+| **Services ancillaires inactifs** | `amazon-photos-session-refresher.service` arrêté/désactivé (démarrage manuel lors des téléchargements). Unités orphelines `cas-paperless-*` désactivées. `anonymization-tools` borné par `MemoryMax=1.5G` + `Nice=15`. | Libère ~`600 MiB` RAM immédiatement et supprime la dette systemd sans casser d'usage actif. |
 
 ---
 
-## 4. Phased Architectural Mitigation Plan (Frigate-First)
+## 4. Plan d'Exécution Verrouillé (Tâches Atomiques)
 
-### Phase 0 — Stop the Bleeding & Armor Frigate (Immediate, ~30–45 min)
-*Zero structural risk; eliminates the 10×/night OOM storm and protects Frigate from being killed or starved.*
+### PHASE 0 — Blindage Frigate, Arrêt de l'Hémorragie OOM & Correctifs Sentinel
 
-1. **Protect Frigate (Tier-0) in [docker-compose.calypso.yml](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/docker-compose.calypso.yml):**
-   - Add `oom_score_adj: -900` (un-killable by OOM killer).
-   - Add `mem_reservation: 6g`, `mem_limit: 12g`, `blkio_config: { weight: 900 }`.
-2. **Fix `cas_visual_worker.py` OOM leak & 5s scan bomb** (in `CAS_Management` / `CAS_Production`):
-   - [cas_scene_ocr.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_scene_ocr.py): cap `DEFAULT_MAX_DIM` to `2048`, disable ORT `enable_cpu_mem_arena` (or cap via `SessionOptions`), bound `warpPerspective` output dims, explicitly `del` intermediate arrays.
-   - [cas_geocoding.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_geocoding.py#L216): pass `mode=1` to `rg.search()` (eliminates the 16-process fork bomb).
-   - [cas_barcode_scanner.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_barcode_scanner.py#L108): use `with Image.open(...)` + downscale before decode.
-   - [cas_visual_worker.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/cas_visual_worker.py): add `gc.collect()` + `malloc_trim(0)` every N items, recycle worker after e.g. 200 items, stop calling `Image.open()` on non-images, increase poll interval from `5s` → `60s` (or use a cursor/spool instead of full-vault `glob`).
-3. **Put hard memory ceilings on all non-Frigate containers & backup jobs:**
-   - `cas-core`: `mem_limit: 8g`, `memswap_limit: 10g`, `oom_score_adj: 500`, `blkio_config: { weight: 100 }`.
-   - `cas-immich-*`: explicit `mem_limit` (`immich-server: 2g`, `immich-ml: 3g`, `immich-database: 2g`, `immich-redis: 512m`).
-   - `calypso-cold-backup.service`: add `MemoryMax=3G`, `MemoryHigh=2G`, and `--bwlimit=25000` (25 MB/s) in [calypso-cold-backup.sh](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/calypso-nas/system/calypso-cold-backup.sh#L34).
-4. **Fix `calypso-sentinel` critical bugs:**
-   - Fix MQTT topic prefix (`calypso_frigate/{cam}/recordings/set`).
-   - Enforce `gpu_fatal_strikes >= 3` before reboot.
-   - Include `cas-docling-worker` in VRAM soft-stop.
-   - Add a maintenance/skip flag for intentionally stopped containers (so it doesn't fight `cas-immich-server`).
+#### `T0.1` — Blinder le conteneur Frigate (Tier-0) `[USER + NOPASSWD]`
+- **Dépôt / Branche :** `frigate` → `git checkout -b refactor/frigate-tier0-hardening`
+- **Fichier :** `docker-compose.calypso.yml` (sous `services.frigate:`)
+- **Modification exacte :**
+  ```yaml
+    oom_score_adj: -900
+    mem_reservation: 6g
+    mem_limit: 12g
+    memswap_limit: 12g
+    blkio_config:
+      weight: 900
+  ```
+- **Déploiement :** `docker compose -f docker-compose.calypso.yml up -d`
+- **Validation PASS :**
+  - `make test-config` → `142/142 OK`
+  - `docker inspect frigate --format '{{.HostConfig.OomScoreAdj}} {{.HostConfig.Memory}} {{.HostConfig.BlkioWeight}}'` → `-900 12884901888 900`
+  - Invariant Frigate `/api/stats` PASS.
+- **Doc synchrone :** Mettre à jour `ARCHITECTURE.md` (§ ressources/isolation Frigate).
+- **Commit :** `feat(frigate): enforce Tier-0 OOM protection, memory bounds, and blkio weight 900` → `git push -u origin refactor/frigate-tier0-hardening`.
+- **Rollback :** `git revert HEAD && docker compose -f docker-compose.calypso.yml up -d`.
+
+#### `T0.2` — Corriger les 4 bugs critiques de `calypso-sentinel` & `gpu-throttle.sh` `[USER + NOPASSWD]`
+- **Dépôt / Branche :** `frigate` → `refactor/frigate-tier0-hardening`
+- **Fichiers :**
+  1. `gpu/calypso-sentinel` :
+     - **L655–663 (`handle_nfs_circuit`) :** Remplacer le préfixe MQTT `frigate/{cam}/recordings/set` par `calypso_frigate/{cam}/recordings/set` (aligné sur `config.yml:86`).
+     - **L795–797 (`handle_fatal_gpu`) :** Incrémenter `state.gpu_fatal_strikes` à chaque échec consécutif `nvidia-smi` / Xid, remettre à `0` sur succès, et n'appeler `handle_fatal_gpu` qu'à `state.gpu_fatal_strikes >= 3`.
+     - **L627 & L645 (`handle_vram_and_batch`) :** Inclure `cas-docling-worker` dans `supervisorctl stop/start` (aligné sur `CAS_GPU_WORKERS` L45).
+     - **L442–499 (`probe_all_docker_containers`) :** Lire une liste d'exclusion optionnelle `/etc/calypso-sentinel-skip-containers` (une ligne par conteneur) ; y inscrire `cas-immich-server` pour stopper le conflit tant que `:ro` n'est pas arbitré.
+  2. `gpu/gpu-throttle.sh` :
+     - **L43, L47, L55 :** Corriger `${MIN_FPS_INT:- -1}` en `${MIN_FPS:- -1}` (cast entier `MIN_FPS_INT=${MIN_FPS%.*}`).
+- **Déploiement :**
+  - `sudo -n install -m 0755 gpu/calypso-sentinel /usr/local/bin/calypso-sentinel`
+  - `sudo -n install -m 0755 gpu/gpu-throttle.sh /usr/local/bin/gpu-throttle.sh`
+  - `sudo -n systemctl restart calypso-sentinel.service`
+  - `docker stop cas-immich-server`
+- **Validation PASS :**
+  - `python3 -m py_compile gpu/calypso-sentinel && bash -n gpu/gpu-throttle.sh`
+  - `tests/test-sentinel.sh` PASS
+  - `systemctl is-active calypso-sentinel.service` → `active`
+  - Après 60s : `docker ps -a --filter name=cas-immich-server --format '{{.Status}}'` reste `Exited`.
+- **Doc synchrone :** `gpu/README.md` ou `ARCHITECTURE.md` (note sur `/etc/calypso-sentinel-skip-containers` et seuil 3 strikes GPU).
+- **Commit :** `fix(sentinel): fix Frigate MQTT prefix, 3-strike GPU reboot guard, docling VRAM stop, and gpu-throttle var` → push.
+
+#### `T0.3` — Corriger le bug de rétention snapshot + `nice` dans `frigate-cleanup.sh` `[USER + NOPASSWD]`
+- **Dépôt / Branche :** `frigate` → `refactor/frigate-tier0-hardening`
+- **Fichier :** `frigate-cleanup.sh`
+  - **L309 :** Restreindre `prune_by_age 1 "$NAS_DIR/snapshots"` avec `-maxdepth 1` (ou exclure les sous-dossiers caméras déjà purgés à 30j L301–306) pour ne plus détruire les snapshots `person` de 7–30j.
+  - **L80 / cron :** Préfixer la commande cron dans `/etc/cron.d/frigate-cleanup` par `nice -n 19 ionice -c 3`.
+- **Déploiement :** `sudo -n install -m 0755 frigate-cleanup.sh /usr/local/bin/frigate-cleanup.sh` + mise à jour `/etc/cron.d/frigate-cleanup`.
+- **Validation PASS :** `bash -n frigate-cleanup.sh && /usr/local/bin/frigate-cleanup.sh --dry-run` (exit 0, 0 snapshot caméra <30j marqué pour suppression).
+- **Commit :** `fix(cleanup): prevent 1-day snapshot prune from wiping 30-day camera subdirs and add nice/ionice` → push.
+
+#### `T0.4` — Corriger la fuite OOM 14.7 GiB de `cas_visual_worker.py` & borner `cas-core` `[USER + NOPASSWD]`
+- **Dépôt / Branche :** `CAS_Management` → `git checkout -b refactor/cas-oom-io-isolation`
+- **Fichiers & modifications exactes :**
+  1. `scripts/cas_scene_ocr.py` :
+     - **L56 :** Réduire `DEFAULT_MAX_DIM = 2048` (au lieu de `3840`).
+     - **L379–391 :** Initialiser `RapidOCR` avec options ONNX Runtime bornées (`intra_op_num_threads=2`, `inter_op_num_threads=1`, `enable_cpu_mem_arena=False` si supporté par la version installée — vérifier la signature dans `cas-core` avant édition ; à défaut, recycler le process worker tous les 150 items).
+     - **L230 (`detect_and_rectify_document`) :** Borner `maxWidth = min(maxWidth, 2048)` et `maxHeight = min(maxHeight, 2048)` avant `cv2.warpPerspective`, et libérer explicitement `del rgb_array, bgr_array, gray, blurred, edged`.
+  2. `scripts/cas_geocoding.py` :
+     - **L216 :** Remplacer `rg.search([(lat, lon)])` par `rg.search([(lat, lon)], mode=1)` (supprime le fork de 16 workers `multiprocessing.Pool`).
+  3. `scripts/cas_barcode_scanner.py` :
+     - **L108–148 :** Remplacer `pil_img = Image.open(img_path)` par `with Image.open(img_path) as pil_img:` et redimensionner avec `pil_img.thumbnail((2048, 2048))` avant `zxingcpp` / `pyzbar`.
+  4. `scripts/cas_visual_worker.py` :
+     - **L56–96 (`is_image_blob`) :** Ne **jamais** appeler `Image.open(blob_path)` en fallback sur les fichiers non-images ; s'arrêter aux magic bytes (JPEG, PNG, WebP, HEIC/HEIF, TIFF, BMP, GIF).
+     - **L545–565 (`run_daemon`) :**
+       - Passer `interval_sec` de `5.0` → `60.0` (configurable via env `CAS_VISUAL_POLL_INTERVAL_SEC`, défaut `60`).
+       - Appeler `gc.collect()` + `ctypes.CDLL("libc.so.6").malloc_trim(0)` tous les 10 items traités.
+       - Ajouter un compteur `CAS_VISUAL_MAX_ITEMS_PER_PROCESS=150` : sortir proprement (`sys.exit(0)`) après 150 items traités pour que `supervisord` recycle l'arène mémoire à zéro.
+  5. `scripts/cas_docling_worker.py` :
+     - **L59 :** Fermer le descripteur avec `with blob_path.open("rb") as f: header = f.read(1024)`.
+     - **L455–471 & L595–600 :** Ignorer les blobs images (laisser `cas_visual_worker.py` propriétaire exclusif de `<h64>.docling.md` pour les images afin de supprimer la race condition).
+     - **L589–605 :** Passer l'intervalle de scan de `5.0` → `60.0`s (`CAS_DOCLING_POLL_INTERVAL_SEC`, défaut `60`) + `gc.collect()` + `torch.cuda.empty_cache()` après chaque document traité.
+  6. `scripts/cas_vector_worker.py` :
+     - **L518–637 :** Appeler `gc.collect()` et `torch.cuda.empty_cache()` à la fin de chaque batch.
+     - **L528–553 :** Redimensionner chaque image PIL (`img.thumbnail((1024, 1024))`) à l'entrée du batch avant stockage en liste.
+  7. `docker/cas-core/supervisord.conf` :
+     - **L333–352 (`[program:cas-visual-worker]`) :** Ajouter `OMP_NUM_THREADS="2",ORT_INTRA_OP_NUM_THREADS="2",MALLOC_ARENA_MAX="2"` dans `environment=`.
+  8. `docker-compose.cas.yml` :
+     - Sous `services.cas-core:`, ajouter :
+       ```yaml
+         oom_score_adj: 500
+         mem_limit: 8g
+         memswap_limit: 10g
+         cpus: "6.0"
+         blkio_config:
+           weight: 100
+       ```
+- **Sync `CAS_Production` & Déploiement :**
+  - Committer + pousser dans `CAS_Management` (`refactor/cas-oom-io-isolation`).
+  - Dans `CAS_Production` : vérifier `git diff .env` (sauvegarder `.env` en `.env.bak`), puis `git fetch origin && git checkout origin/refactor/cas-oom-io-isolation` (en restaurant `.env`).
+  - Redémarrer `cas-core` (`sudo -n systemctl restart cas-core.service`).
+- **Validation PASS :**
+  - Suite de tests unitaires `CAS_Management` (`pytest` sur visual/docling/vector/geocoding/barcode).
+  - `docker inspect cas-core --format '{{.HostConfig.Memory}} {{.HostConfig.OomScoreAdj}} {{.HostConfig.BlkioWeight}}'` → `8589934592 500 100`.
+  - Surveiller 15 min : **0** OOM-kill dans `journalctl -k`, RSS `cas_visual_worker.py` < `1.5 GiB`, invariant Frigate PASS.
+- **Commit :** `fix(cas-workers): fix cas_visual_worker OOM leak, cap cas-core at 8GB, eliminate 5s Btrfs scans and docling race` → push.
+
+#### `T0.5` — Borner `calypso-cold-backup` en RAM & débit `rsync` `[USER + NOPASSWD]`
+- **Dépôt / Branche :** `calypso-nas` → `fix/cold-backup-io-throttle` (déjà active)
+- **Fichiers :**
+  1. `system/calypso-cold-backup.service` : ajouter `MemoryMax=3G` et `MemoryHigh=2G`.
+  2. `system/calypso-cold-backup.sh` L34 : ajouter `--bwlimit=25000` (25 Mo/s max) dans `RSYNC_COLD_OPTS`.
+- **Déploiement :** `sudo -n install -m 0644 system/calypso-cold-backup.service /etc/systemd/system/calypso-cold-backup.service && sudo -n systemctl daemon-reload`.
+- **Validation PASS :** `bash -n system/calypso-cold-backup.sh && systemd-analyze verify /etc/systemd/system/calypso-cold-backup.service`.
+- **Doc synchrone :** `docs/architecture.md` (mentionner `MemoryMax=3G` et `--bwlimit=25000`).
+- **Commit :** `fix(backup): cap cold-backup memory at 3G and rsync bandwidth at 25MB/s` → push.
 
 ---
 
-### Phase 1 — Decouple Hot Random I/O from Cold Btrfs RAID6 (Highest Architectural ROI)
-*Eliminates Btrfs `btrfs-transaction` >120s stalls permanently.*
+### PHASE 1 — Découplage Stockage Chaud (NVMe) vs Froid (Btrfs RAID6)
 
-1. **Move CAS SQLite Indexes off Btrfs RAID6 → NVMe (`/srv/hot/cas_indexes`):**
-   - `/dev/nvme0n1p2` has **184 GiB free** (`59%` used). Moving `INDEXES_DIR` (`search_index.db`, `vector_index.db`, `health_index.db`, `cursors.sqlite`) from `/mnt/storage/vault/index` to `/srv/hot/cas_indexes` eliminates 100% of CAS SQLite CoW random writes on `md127`, speeds up `cas-project` / `cas-graph-reduce` / `cas-lsh` by 10–50×, and stops `btrfs-cleaner` lockups.
-   - Add a nightly SQLite `.backup` / `VACUUM INTO` snapshot to `/mnt/storage/vault/index_backup/` so cold backups still capture the DBs cleanly without live lock contention.
-   - Add `PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL;` to `cas_pivot_tree_builder.py:555` and periodic `PRAGMA wal_checkpoint(TRUNCATE)` in reducer/maintenance scripts.
-2. **Isolate Frigate Recordings from `btrbk` Snapshots & Btrfs CoW:**
-   - Create a dedicated Btrfs subvolume `@frigate` (with `chattr +C` NOCOW) mounted at `/mnt/storage/media/video_archive/frigate_calypso` (or keep a 24h hot ring on NVMe if desired — at `motion.days: 1`, check actual daily GB size first).
-   - **Result:** `btrbk` daily snapshots of `@syno` will **no longer pin deleted Frigate video segments** for 3 months, immediately stopping `/mnt/storage` bloat and CoW fragmentation.
-   - Fix [frigate-cleanup.sh](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/frigate-cleanup.sh#L309) snapshot over-pruning bug and wrap it in `nice -n 19`.
-3. **Eliminate CAS Vault Read Amplification:**
-   - Refactor `cas_pivot_tree_builder.py:1231` to load each sidecar **once** (or read from SQLite `search_index.db` on NVMe instead of re-reading `<h64>.json` 8–9 times from HDD!), and run `pivot-build` only when delta-sync actually ingested new items (not blindly every 30 min).
-   - Remove the unconditional `backfill_all()` calls from [ocr_reconcile.py](file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production/scripts/ocr_reconcile.py#L474-L486) and fix the `cas_docling_worker` vs `cas_visual_worker` `.docling.md` race + FD leak.
+#### `T1.1` — Déplacer les index SQLite CAS (`2.4 GiB`) de RAID6 vers NVMe (`/srv/hot/cas_indexes`) `[USER + NOPASSWD]`
+- **Prérequis :** Vérifier `df -h /` (> `150 GiB` libres).
+- **Procédure sans perte de données :**
+  1. Mettre en pause les timers CAS (`sudo -n systemctl stop cas-project.timer cas-ingest.timer cas-lsh.timer cas-graph-reduce.timer cas-vector-dedup.timer cas-ocr-reconcile.timer`) et arrêter `cas-core` (`sudo -n systemctl stop cas-core.service`).
+  2. Créer `/srv/hot/cas_indexes` (`mkdir -p /srv/hot/cas_indexes`) et synchroniser les DBs (`rsync -aH /mnt/storage/vault/index/ /srv/hot/cas_indexes/`).
+  3. Vérifier l'intégrité SQLite (`sqlite3 /srv/hot/cas_indexes/search_index.db "PRAGMA integrity_check;"` et idem `vector_index.db`).
+  4. Dans `CAS_Production/.env` (et `docker-compose.cas.yml` volumes si `INDEXES_DIR` est monté séparément) : définir `INDEXES_DIR=/srv/hot/cas_indexes` et ajouter le bind-mount `/srv/hot/cas_indexes:/srv/hot/cas_indexes` dans `docker-compose.cas.yml`.
+  5. Dans `CAS_Management` (`refactor/cas-oom-io-isolation`) :
+     - `scripts/cas_pivot_tree_builder.py:555-558` : ajouter `timeout=30.0`, `PRAGMA busy_timeout=30000;`, `PRAGMA journal_mode=WAL;`.
+     - `scripts/cas_pivot_tree_builder.py:1210-1235` : mettre en cache la lecture des `<h64>.json` en une seule passe (ou lire depuis `search_index.db` sur NVMe) au lieu de 8–9 lectures disque par asset, et ne reconstruire les arbres que si `delta_sync` a modifié ≥ 1 asset.
+     - `scripts/ocr_reconcile.py:474-486` : supprimer les appels inconditionnels `cas_docling_worker.backfill_all()` et `cas_visual_worker.backfill_all()`.
+     - Ajouter un script `scripts/backup_cas_indexes.sh` qui exécute `sqlite3 <db> ".backup '/mnt/storage/vault/index_backup/<db>'"` + `PRAGMA wal_checkpoint(TRUNCATE);` 1×/jour (planifié en Phase 3 à `04:15`, avant `calypso-backup` Restic à `04:30`).
+  6. Redémarrer `cas-core.service` et réactiver les timers CAS.
+- **Validation PASS :**
+  - `cas-core` healthy, `make -C /home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Production pivot-build` termine en < 60s (vs > 4h sur RAID6).
+  - `lsof` / `docker exec cas-core` confirme que les DBs ouvertes sont sous `/srv/hot/cas_indexes`.
+  - Invariant Frigate PASS, `PSI IO full avg60 < 15%`.
+- **Commit :** `perf(cas): move SQLite indexes to NVMe (/srv/hot/cas_indexes), deduplicate pivot sidecar reads, remove ocr_reconcile full backfill` → push.
 
----
-
-### Phase 2 — Fix Kernel I/O Scheduling, Dirty-Page Tuning & Cgroup Isolation
-*Ensures background jobs physically cannot starve Frigate even during peak HDD activity.*
-
-1. **Kernel VM & RAID6 Sysctl (`/etc/sysctl.d/99-calypso-io.conf`):**
-   - `vm.swappiness = 10` (stop swapping out active workers when page cache fills during backups).
-   - `vm.dirty_background_bytes = 67108864` (64 MiB) and `vm.dirty_bytes = 268435456` (256 MiB) — replaces `10%/20%` (`3.1–6.2 GiB` burst stalls) with smooth continuous writeback.
-   - `vm.vfs_cache_pressure = 50` (keep dentries/inodes cached to reduce Btrfs metadata reads).
-   - RAID6 tuning (`udev` / boot service): `stripe_cache_size = 4096` and `sync_speed_max = 30000` (30 MB/s cap on `mdcheck` scrubs).
-2. **Real I/O Throttling (Don't Rely on `mq-deadline` + `ionice`):**
-   - Enable `bfq` I/O scheduler on `sd[a-e]` (via `udev` rule + `bfq` kernel module if available in Ubuntu 6.17) **AND** set explicit cgroup v2 `IOReadBandwidthMax` / `IOWriteBandwidthMax` on all heavy systemd batch units (`calypso-backup`, `calypso-prune`, `calypso-cold-backup`, `calypso-btrfs-scrub`, `cas-lsh`, `cas-graph-reduce`, `cas-hdbscan`).
-   - Add `noatime` to `/mnt/storage` in `/etc/fstab` (eliminates metadata write amplification on every read during `rsync`/`glob`).
-   - Apply container-level limits (`--blkio-weight`, `--cpus`, `--memory`) directly in `docker-compose.cas.yml` so `docker exec` jobs cannot escape host cgroup limits.
-
----
-
-### Phase 3 — De-Conflict & Spread Out All Scheduled Jobs (24h / Weekly / Monthly)
-
-Eliminate the **03:00–05:30 daily wall** and **Sunday 4-way storm** by spreading background jobs across distinct non-overlapping windows and enforcing a shared `flock` mutex (`/run/lock/calypso-raid6-batch.lock`) for heavy RAID6 batch jobs:
-
-| Window | Current Pile-Up | Proposed Spread-Out Schedule |
-| :--- | :--- | :--- |
-| **Daily `00:00`** | `btrbk` + `logrotate` + `cas-disk-cleanup` | `00:05` `btrbk` (excludes `@frigate` & NVMe SQLite) |
-| **Daily `01:00–02:30`** | `cas-caption` (`02:00`), `cas-immich-db-backup` (`02:30`), `cas-iphone-backup` (hourly) | `01:30` `cas-immich-db-backup` (symlink `latest`, no duplicate `cp`); `02:00` `cas-caption` (GPU) |
-| **Daily `03:00–05:30`** | **8 jobs stacked** (`03:00`, `03:17`, 3×`03:30`, `03:40`, `04:30`, `05:00`) | `03:00` `frigate-cleanup` (`nice -n 19`); `03:30` `cas-late-classify` (fix double-trigger!); `04:30` `calypso-backup` (Restic, `30M` IO cap) |
-| **Daytime / Off-Peak** | Unused for batch jobs! | `10:00` `cas-gdrive-harvest`; `11:00` `cas-custody-manifest`; `13:00` `cas-lsh` (once indexes on NVMe, runs in minutes); `14:30` `cas-vector-dedup`; `16:00` `cas-graph-reduce` |
-| **Weekly (Spread across week)** | All dumped on Sunday `02:00–05:30` | **Wed `04:00`**: `calypso-prune` (Restic); **Thu `13:00`**: `cas-hdbscan`; **Sat `04:00`**: `cas-immich-value-check` (fix daily double-trigger!); **Sun `10:00`**: `calypso-cold-backup` (`--bwlimit=25000`, `MemoryMax=3G`, waits for no RAID6 lock) |
-| **Monthly** | 1st Sat `smartd` Long + 1st Sun `mdcheck` (random 24h) + 15th `btrfs-scrub` | **1st Tue `10:00`**: `mdcheck_start` (`RandomizedDelaySec=0`, `sync_speed_max=30000`, `duration=4h`); **10th `10:00`**: `smartd` Long; **20th `10:00`**: `calypso-btrfs-scrub` (capped) |
-| **Continuous** | `cas-project` (30m), `cas-ingest` (15m), `cas-ocr-reconcile` (boot+24h) | Keep `cas-receive` (2m) & `cas-ingest` (15m) lightweight on NVMe; gate `cas-project` (`pivot-build`) to delta-only; move `cas-ocr-reconcile` to weekly or spool-driven |
+#### `T1.2` — Isoler Frigate (`85 GiB`) dans un sous-volume Btrfs `@frigate` NOCOW hors `btrbk` `[SUDO_INTERACTIVE]`
+- **Dépôt / Branche :** `calypso-nas` → `fix/cold-backup-io-throttle`
+- **Objectif :** Créer un sous-volume Btrfs distinct `@frigate` monté sur `/mnt/storage/media/video_archive/frigate_calypso` (ou enfant direct de `@syno` : en Btrfs, les snapshots de `@syno` s'arrêtent automatiquement aux frontières de sous-volumes enfants !).
+- **Script idempotent à préparer (`calypso-nas/system/migrate-frigate-subvol.sh`) pour exécution `sudo` par l'opérateur :**
+  1. `docker stop frigate` (fenêtre maintenance ~2 min).
+  2. `btrfs subvolume create /mnt/storage/media/video_archive/frigate_calypso_new`
+  3. `chattr +C /mnt/storage/media/video_archive/frigate_calypso_new` (NOCOW avant toute copie).
+  4. `chown nghia-phan:nghia-phan /mnt/storage/media/video_archive/frigate_calypso_new`
+  5. `rsync -a /mnt/storage/media/video_archive/frigate_calypso/ /mnt/storage/media/video_archive/frigate_calypso_new/` (ou déplacement rapide des 24h de `recordings/` + `clips/` + `snapshots/`).
+  6. Swap atomique : `mv frigate_calypso frigate_calypso_old && mv frigate_calypso_new frigate_calypso`.
+  7. `systemctl start frigate-stack.service` → vérifier Invariant Frigate PASS.
+  8. Une fois validé 24h : `rm -rf /mnt/storage/media/video_archive/frigate_calypso_old` (les anciens snapshots `btrbk` libéreront progressivement l'espace au fil de la rotation `7d 4w 3m`).
+- **Validation PASS :**
+  - `btrfs subvolume show /mnt/storage/media/video_archive/frigate_calypso` retourne un subvolume valide.
+  - `lsattr -d /mnt/storage/media/video_archive/frigate_calypso` affiche le flag `C`.
+  - Invariant Frigate PASS.
+- **Doc synchrone :** `calypso-nas/docs/architecture.md` et `frigate/ARCHITECTURE.md`.
+- **Commit :** `feat(storage): add Frigate NOCOW Btrfs subvolume migration script to exclude recordings from btrbk snapshots` → push.
 
 ---
 
-### Phase 4 — Ancillary Services & Immich Cleanup
-1. **Immich (`/data/upload:ro` vs v3 `verifyWriteAccess`):** Pin `IMMICH_VERSION` to a specific tested version instead of floating `release`, and choose between: (a) keeping `/data/upload` writable (`:rw`) while relying on Levels 1–3 (`immich.json` quota=0 / UI lock) so Immich v3 boots cleanly, or (b) keeping Immich stopped until a v3-compatible read-only workaround is tested.
-2. **`anonymization-tools` (~1.24 GiB RAM + 2.85 GiB swap idle):** Either consolidate into a single process or lazy-load `PresidioEngine` on demand + add `MemoryMax=1.5G` / `Nice=15` to `anonymizer-watcher.service`.
-3. **`amazon-photos-session-refresher.service` (~580 MiB RAM idle Chrome):** Stop/disable the persistent headless Chrome daemon when no Amazon Photos download is active (or run Chrome on-demand every 15 min only when `amazon-photos-downloader.service` is active).
-4. **Clean orphaned units:** Disable/remove legacy `cas-paperless-*` systemd units still enabled in `/etc/systemd/system/`.
+### PHASE 2 — Tuning Kernel VM, Ordonnanceur `bfq` & Plafonds RAID6 `[SUDO_INTERACTIVE]`
+
+#### `T2.1` — Déployer le pack système kernel/udev/RAID6 (`calypso-nas`)
+- **Dépôt / Branche :** `calypso-nas` → `fix/cold-backup-io-throttle`
+- **Fichiers à créer dans `calypso-nas/system/` :**
+  1. `sysctl.d/99-calypso-io.conf` :
+     ```ini
+     vm.swappiness = 10
+     vm.dirty_background_bytes = 67108864
+     vm.dirty_bytes = 268435456
+     vm.vfs_cache_pressure = 50
+     ```
+  2. `modules-load.d/bfq.conf` :
+     ```text
+     bfq
+     ```
+  3. `udev/60-calypso-ioschedulers.rules` :
+     ```udev
+     ACTION=="add|change", KERNEL=="sd[a-e]", ATTR{queue/scheduler}="bfq"
+     ```
+  4. `calypso-raid6-tune.service` (Type=oneshot, `After=local-fs.target`) :
+     - `echo 4096 > /sys/block/md127/md/stripe_cache_size`
+     - `echo 30000 > /sys/block/md127/md/sync_speed_max`
+  5. `/etc/fstab` (mise à jour manuelle ou via script vérifié) : ajouter `noatime` sur `/mnt/storage` (`defaults,noatime,nofail`).
+  6. Ajouter un script d'installation root `system/install-io-tuning.sh` qui installe ces 4 fichiers, exécute `modprobe bfq`, `udevadm trigger --subsystem-match=block`, `sysctl --system`, `systemctl enable --now calypso-raid6-tune.service`.
+- **Validation PASS (après exécution `sudo system/install-io-tuning.sh`) :**
+  - `grep "" /sys/block/sd[a-e]/queue/scheduler` → `[bfq]` sur tous les disques `sda..sde`.
+  - `sysctl vm.swappiness vm.dirty_bytes vm.dirty_background_bytes` → `10`, `268435456`, `67108864`.
+  - `cat /sys/block/md127/md/stripe_cache_size /sys/block/md127/md/sync_speed_max` → `4096` et `30000`.
+- **Commit :** `feat(system): add bfq scheduler, vm.dirty byte limits, and RAID6 md127 throttle units` → push.
+
+#### `T2.2` — Throttling cgroup v2 sur Restic (`calypso-backup`, `calypso-prune`) et `btrfs-scrub` `[SUDO_INTERACTIVE / NOPASSWD]`
+- **Dépôt / Branche :** `calypso-nas` → `fix/cold-backup-io-throttle`
+- **Drop-ins à créer et installer dans `/etc/systemd/system/<unit>.d/io-throttle.conf` :**
+  - Cibles : `calypso-backup.service`, `calypso-prune.service`, `calypso-btrfs-scrub.service`, `cas-immich-db-backup.service`.
+  - Contenu exact :
+    ```ini
+    [Service]
+    Nice=19
+    IOSchedulingClass=idle
+    CPUWeight=20
+    IOWeight=10
+    IOReadBandwidthMax=/dev/md127 35M
+    IOWriteBandwidthMax=/dev/md127 35M
+    MemoryMax=2G
+    ```
+  - Dans `calypso-nas/system/calypso-immich-db-backup.sh` L94 : remplacer `cp -f "$FINAL_FILE" "$LATEST_FILE"` par `ln -sf "$(basename "$FINAL_FILE")" "$LATEST_FILE"` (supprime la double écriture sur RAID6).
+- **Commit :** `fix(backup): enforce cgroup IO/CPU/RAM limits on restic, btrfs-scrub, and immich db backup` → push.
 
 ---
 
-## 5. Decisions Needed Before Implementation
+### PHASE 3 — Dé-confliction Complète du Planning (24h / Hebdo / Mensuel)
 
-Please confirm how you want to proceed:
-1. **Start with Phase 0 + Phase 2 (sysctl/limits/sentinel/OOM fix) immediately**, then execute **Phase 1** (move CAS SQLite to `/srv/hot/cas_indexes` + `@frigate` Btrfs subvolume) and **Phase 3** (timer de-confliction)?
-2. **Immich `/data/upload:ro`:** Do you want to switch `/data/upload` back to `:rw` (relying on `immich.json` anti-upload policy) so Immich v3 starts cleanly, or keep `cas-immich-server` disabled for now?
-3. **Idle RAM reclamation:** Okay to stop `amazon-photos-session-refresher.service` while no downloads are running, and remove the orphaned `cas-paperless-*` units?
+#### `T3.1` — Étalement des timers CAS (`CAS_Management` + `CAS_Production`) `[USER + NOPASSWD]`
+- **Dépôt / Branche :** `CAS_Management` → `refactor/cas-oom-io-isolation`
+- **Modifications exactes des timers (supprimer le mur `03:00–05:30` et les 2 bugs double-trigger) :**
+
+| Unité `.timer` | Ancien déclenchement | Nouveau `OnCalendar=` verrouillé | Correctif associé |
+| :--- | :--- | :--- | :--- |
+| `cas-late-classify.timer` | `03:00` **+** `OnBootSec=1800` + `OnUnitActiveSec=86400s` | `*-*-* 03:30:00` (`RandomizedDelaySec=5m`) | **Supprimer** `OnBootSec` & `OnUnitActiveSec` (bug double-trigger). |
+| `cas-immich-value-check.timer` | `Sun 04:00` **+** `OnBootSec=86400s` + `OnUnitActiveSec=86400s` | `Sat *-*-* 04:00:00` (`RandomizedDelaySec=5m`) | **Supprimer** `OnBootSec` & `OnUnitActiveSec` (bug double-trigger). |
+| `cas-gdrive-harvest.timer` | `03:30` | `*-*-* 10:00:00` (`RandomizedDelaySec=5m`) | Ajouter `io-throttle.conf`. |
+| `cas-custody-manifest.timer` | `03:40` | `*-*-* 11:00:00` (`RandomizedDelaySec=5m`) | Ajouter `io-throttle.conf`. |
+| `cas-lsh.timer` | `03:30` | `*-*-* 13:00:00` (`RandomizedDelaySec=5m`) | Déplacé en journée (sur NVMe en Phase 1). |
+| `cas-vector-dedup.timer` | `03:30` | `*-*-* 14:30:00` (`RandomizedDelaySec=5m`) | Déplacé en journée. |
+| `cas-graph-reduce.timer` | `04:30` | `*-*-* 16:00:00` (`RandomizedDelaySec=5m`) | Déplacé en journée. |
+| `cas-hdbscan.timer` | `Sun 02:00` | `Thu *-*-* 13:30:00` (`RandomizedDelaySec=5m`) | Sorti du dimanche + ajouter `io-throttle.conf`. |
+| `cas-ocr-reconcile.timer` | `OnBootSec=30s` + 24h | `Sat *-*-* 11:30:00` (`RandomizedDelaySec=10m`) | Supprimer le thundering herd `boot+30s`. |
+
+- **Déploiement :** `sudo -n install -m 0644 ... /etc/systemd/system/ && sudo -n systemctl daemon-reload && sudo -n systemctl restart cas-*.timer`.
+- **Validation PASS :** `systemctl list-timers --all --no-pager | grep cas-` montre 0 chevauchement dans `03:00–05:30` et 0 double-trigger.
+- **Commit :** `refactor(systemd): spread CAS timers across daytime windows and fix late-classify/immich-value-check double triggers` → push.
+
+#### `T3.2` — Étalement des timers NAS, Scrub & RAID6 (`calypso-nas`) `[SUDO_INTERACTIVE]`
+- **Dépôt / Branche :** `calypso-nas` → `fix/cold-backup-io-throttle`
+- **Planning verrouillé (0 chevauchement) :**
+  - `btrbk.timer` : `*-*-* 00:05:00` (quotidien, hors `@frigate` et hors SQLite NVMe).
+  - `cas-immich-db-backup.timer` : `*-*-* 01:30:00`.
+  - `frigate-cleanup` (`/etc/cron.d/frigate-cleanup`) : `00 03 * * *` (`03:00`, `nice -n 19 ionice -c 3`).
+  - `calypso-backup.timer` (Restic) : `*-*-* 04:30:00`.
+  - `calypso-prune.timer` (Restic) : `Wed *-*-* 04:00:00` (sorti du dimanche).
+  - `calypso-cold-backup.timer` (WD 20TB) : `Sun *-*-* 10:00:00` (retirer `WantedBy=default.target` de `calypso-cold-backup.service` pour éviter un lancement involontaire au reboot !).
+  - `mdcheck_start.timer` (drop-in `/etc/systemd/system/mdcheck_start.timer.d/schedule.conf`) : `OnCalendar=Tue *-*-1..7 10:00:00`, `RandomizedDelaySec=0` (1er mardi 10h, durée 4h via drop-in sur `mdcheck_start.service`).
+  - `smartd.conf` : Long self-test le 10 du mois à 10h (`L/../10/./10`), Short le lundi 02h.
+  - `calypso-btrfs-scrub.timer` : `*-*-20 10:00:00` (20 du mois à 10h, loin du `mdcheck` du 1er mardi et du `smartd` du 10).
+- **Commit :** `refactor(schedule): de-conflict backup, prune, cold-backup, mdcheck, smartd, and btrfs-scrub windows` → push.
+
+---
+
+### PHASE 4 — Nettoyage Services Ancillaires & Arbitrage Immich
+
+#### `T4.1` — Désactiver les unités orphelines `cas-paperless-*` et le Chrome inactif `amazon-photos` `[USER + NOPASSWD]`
+- `sudo -n systemctl disable --now cas-paperless-compose.service cas-paperless-perms.service cas-paperless-webhook.service cas-paperless-value-check.timer cas-paperless-wakeup.timer` (ignorer si déjà inactif).
+- `systemctl --user disable --now amazon-photos-session-refresher.service` (libère ~`580 MiB` RAM ; relancer manuellement avant un import Amazon Photos).
+- **Validation PASS :** `pgrep -fa "chrome.*9222"` vide ; `systemctl list-unit-files 'cas-paperless*'` tous `disabled`.
+
+#### `T4.2` — Borner `anonymization-tools` `[USER]`
+- Ajouter `Nice=15`, `MemoryHigh=1G`, `MemoryMax=1.5G` dans `~/.config/systemd/user/anonymizer-watcher.service` + `systemctl --user daemon-reload && systemctl --user restart anonymizer-watcher.service`.
+
+#### `T4.3` — Arbitrage Immich (hors chemin critique Frigate — nécessite validation explicite)
+- **État actuel :** `cas-immich-server` reste arrêté et listé dans `/etc/calypso-sentinel-skip-containers` (0 impact Frigate).
+- **Option A (recommandée pour réactiver Immich) :** Épingler `IMMICH_VERSION` dans `CAS_Production/.env` à la version exacte testée (ne plus utiliser le tag flottant `release`), repasser `/data/upload` en `:rw` dans `docker-compose.immich.yml:262` en conservant les niveaux 1–3 (`immich.json` quota=0 + lock UI), puis retirer `cas-immich-server` de `/etc/calypso-sentinel-skip-containers`.
+- **Option B :** Maintenir Immich désactivé tant que le verrou hardware `:ro` Niveau 4 est exigé.
+
+---
+
+## 5. Critères d'Acceptation Globaux (Fin de Plan)
+
+1. **Frigate Tier-0 :** `OomScoreAdj=-900`, `BlkioWeight=900`, `mem_limit=12g`, 8/8 caméras à `~10 fps`, **0** erreur `watchdog`/`record.maintainer` sur 48h continues (incluant un cycle nocturne + dimanche cold-backup).
+2. **Mémoire & Swap :** **0** OOM-kill kernel sur 48h ; `/swap.img` utilisé `< 20%` (`< 1.6 GiB` vs `8.0 GiB` saturé).
+3. **Disque & Btrfs :** `sd[a-e]` sous `[bfq]`, `PSI IO full avg300 < 15%` en régime nominal, `cas-project` (`pivot-build`) `< 60s` sur NVMe `/srv/hot/cas_indexes`, `/mnt/storage/media/video_archive/frigate_calypso` en sous-volume Btrfs NOCOW (`+C`) hors snapshots `btrbk`.
+4. **Propreté Git :** Branches propres poussées sur `frigate`, `CAS_Management`, `calypso-nas`, documentation synchrone à jour, aucun secret committé.
