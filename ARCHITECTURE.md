@@ -109,6 +109,7 @@ Capture and detect processes communicate via **ZMQ IPC sockets** bound to the co
 | Devices | 5 nvidia devices | `devices:` block |
 | Runtime | `nvidia` | `runtime: nvidia` |
 | Env vars | 6 (TZ, NVIDIA×2, PLUS_API_KEY, FRIGATE_LOG_LEVEL, **S6_STAGE2_HOOK**) | `environment:` block |
+| Tier-0 Isolation | `oom_score_adj: -900`, `mem_reservation: 6g`, `mem_limit: 12g`, `memswap_limit: 12g`, `blkio_config.weight: 900` | Tier-0 Home Security protection |
 
 ### 2.3 Container init — s6-overlay v3 + stage-2 hook
 

@@ -4,6 +4,12 @@ services:
     image: ghcr.io/blakeblackshear/frigate:stable-tensorrt
     network_mode: host
     shm_size: "5120m"
+    oom_score_adj: -900
+    mem_reservation: 6g
+    mem_limit: 12g
+    memswap_limit: 12g
+    blkio_config:
+      weight: 900
     environment:
       TZ: Europe/Paris
       NVIDIA_VISIBLE_DEVICES: all
