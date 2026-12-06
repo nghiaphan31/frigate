@@ -27,6 +27,7 @@ MQTT_AVAIL_TOPIC  = "calypso/sentinel/availability"
 STORAGE_MOUNT_PATH = Path("/mnt/storage")
 STORAGE_CANARY_PATH = STORAGE_MOUNT_PATH / ".storage_pool_ready"
 STORAGE_DEPENDENT_CONTAINERS = {"frigate", "calypso-samba", "cas-core", "cas-immich-server"}
+SKIP_CONTAINERS_FILE = Path("/etc/calypso-sentinel-skip-containers")
 REBOOT_HISTORY_FILE = Path("/var/lib/calypso-watchdog/gpu_reboot_history")
 RESTIC_STATUS_FILE  = Path("/home/nghia-phan/restic/status.json")
 RESTIC_LOCK_FILE    = Path("/tmp/restic_calypso_backup.lock")
@@ -439,25 +440,45 @@ def probe_cas_core_deep():
 
     return (len(unhealthy_workers) == 0), unhealthy_workers
 
+def load_skip_containers():
+    skip = {
+        item.strip()
+        for item in os.environ.get("CALYPSO_SENTINEL_SKIP_CONTAINERS", "").split(",")
+        if item.strip()
+    }
+    if SKIP_CONTAINERS_FILE.exists():
+        try:
+            skip |= {
+                line.strip()
+                for line in SKIP_CONTAINERS_FILE.read_text().splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            }
+        except Exception:
+            pass
+    return skip
+
 def probe_all_docker_containers():
     """
     Point 8a: Verify all 15 expected Docker containers on Calypso are running and not unhealthy,
     plus HTTP liveness checks on cas-immich-server (:2283) and fids (:8099).
     """
-    rc, out = run_cmd(
-        ["docker", "inspect", "-f", "{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"] + EXPECTED_DOCKER_CONTAINERS,
-        timeout_s=4
-    )
+    skip_containers = load_skip_containers()
+    active_expected = [name for name in EXPECTED_DOCKER_CONTAINERS if name not in skip_containers]
     found = {}
-    if out:
-        for line in out.splitlines():
-            parts = line.lstrip("/").split("|")
-            if len(parts) == 3:
-                found[parts[0]] = (parts[1], parts[2])
+    if active_expected:
+        rc, out = run_cmd(
+            ["docker", "inspect", "-f", "{{.Name}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}"] + active_expected,
+            timeout_s=4
+        )
+        if out:
+            for line in out.splitlines():
+                parts = line.lstrip("/").split("|")
+                if len(parts) == 3:
+                    found[parts[0]] = (parts[1], parts[2])
 
     unhealthy = []
     stopped_to_start = []
-    for name in EXPECTED_DOCKER_CONTAINERS:
+    for name in active_expected:
         if name not in found:
             unhealthy.append(f"{name}:missing")
             continue
@@ -482,12 +503,13 @@ def probe_all_docker_containers():
         state.last_container_restart_ts = now
 
     # HTTP liveness for Immich (:2283) and FIDS (:8099)
-    try:
-        with urllib.request.urlopen("http://127.0.0.1:2283/api/server/ping", timeout=2.5) as r:
-            if b"pong" not in r.read():
-                unhealthy.append("immich-http:bad_pong")
-    except Exception:
-        unhealthy.append("immich-http:down")
+    if "cas-immich-server" not in skip_containers:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:2283/api/server/ping", timeout=2.5) as r:
+                if b"pong" not in r.read():
+                    unhealthy.append("immich-http:bad_pong")
+        except Exception:
+            unhealthy.append("immich-http:down")
 
     try:
         with urllib.request.urlopen("http://127.0.0.1:8099/api/health", timeout=2.5) as r:
@@ -624,7 +646,7 @@ def handle_vram_and_batch(gpu_data):
         # 2. Stop CAS workers if still tight
         if not state.cas_workers_paused:
             print("[WARN] VRAM < 2000 MiB. Suspending CAS batch workers...", file=sys.stderr)
-            run_cmd(["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "stop", "cas-visual-worker", "cas-vector-worker"], timeout_s=5)
+            run_cmd(["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "stop", *CAS_GPU_WORKERS], timeout_s=5)
             state.cas_workers_paused = True
 
     # Hard Circuit: Pause Immich ML
@@ -642,7 +664,7 @@ def handle_vram_and_batch(gpu_data):
 
     if state.cas_workers_paused and vram_free >= 4000:
         print("[INFO] Resuming CAS batch workers...", file=sys.stderr)
-        run_cmd(["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "start", "cas-visual-worker", "cas-vector-worker"], timeout_s=5)
+        run_cmd(["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "start", *CAS_GPU_WORKERS], timeout_s=5)
         state.cas_workers_paused = False
 
 def handle_nfs_circuit(nfs_ok):
@@ -653,13 +675,13 @@ def handle_nfs_circuit(nfs_ok):
         elif (now - state.nfs_down_since >= 30) and not state.nfs_tripped:
             print("[CRITICAL] Storage /mnt/storage offline >= 30s. Cutting off Frigate recordings via MQTT...", file=sys.stderr)
             for cam in FRIGATE_CAMERAS:
-                mqtt_publish(f"frigate/{cam}/recordings/set", "OFF")
+                mqtt_publish(f"calypso_frigate/{cam}/recordings/set", "OFF")
             state.nfs_tripped = True
     else:
         if state.nfs_tripped:
             print("[INFO] Storage /mnt/storage healthy. Restoring Frigate recordings via MQTT...", file=sys.stderr)
             for cam in FRIGATE_CAMERAS:
-                mqtt_publish(f"frigate/{cam}/recordings/set", "ON")
+                mqtt_publish(f"calypso_frigate/{cam}/recordings/set", "ON")
             state.nfs_tripped = False
         state.nfs_down_since = None
 
@@ -788,11 +810,16 @@ def main():
             ha_down_p1 = (state.ha_down_since is not None and (now_ts - state.ha_down_since >= 180))
             frigate_down_p1 = (state.frigate_fail_streak >= 3)
 
+            if fatal_xids or (gpu_data is None):
+                state.gpu_fatal_strikes += 1
+            else:
+                state.gpu_fatal_strikes = 0
+
             # Check P1 conditions
-            if fatal_xids or (gpu_data is None) or d_procs_p1 or frigate_down_p1 or (state.nfs_tripped) or ha_down_p1:
+            if (state.gpu_fatal_strikes >= 3) or d_procs_p1 or frigate_down_p1 or (state.nfs_tripped) or ha_down_p1:
                 severity = "P1"
                 status = "CRITICAL"
-                if fatal_xids or (gpu_data is None):
+                if state.gpu_fatal_strikes >= 3:
                     status = "FATAL_GPU_WEDGED"
                     handle_fatal_gpu(fatal_xids)
             # Check P2 conditions

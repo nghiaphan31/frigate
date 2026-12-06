@@ -39,6 +39,8 @@ if [ "$MIN_FPS" = "-1" ]; then
     exit 0
 fi
 
+MIN_FPS_INT=${MIN_FPS%.*}
+
 # Ignore negative/invalid FPS (e.g. during startup or when no camera stats available)
 if [ "${MIN_FPS_INT:- -1}" -lt 0 ] 2>/dev/null; then
     exit 0
