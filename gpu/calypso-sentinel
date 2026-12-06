@@ -34,7 +34,9 @@ RESTIC_LOCK_FILE    = Path("/tmp/restic_calypso_backup.lock")
 IMMICH_SQL_STATUS_FILE = Path("/mnt/storage/backups/hosts/calypso/immich_sql/status.json")
 ASUS_BACKUP_STATUS_FILE = Path("/mnt/storage/backups/hosts/asus/status.json")
 PI_MPP_BACKUP_STATUS_FILE = Path("/mnt/storage/backups/hosts/pi-mpp-solar/status.json")
-CAS_WAL_DIR = Path("/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Management/local_ssd/vault/index")
+CAS_WAL_DIR = Path(os.environ.get("CAS_WAL_DIR", "/srv/hot/cas_indexes"))
+if not CAS_WAL_DIR.exists():
+    CAS_WAL_DIR = Path("/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Management/local_ssd/vault/index")
 
 FRIGATE_CAMERAS = [
     "allee_sur_le_cote", "buro", "cuisine", "jardin_arriere",
