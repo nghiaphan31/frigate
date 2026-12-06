@@ -283,7 +283,7 @@ flowchart TD
 | **Who** | The `onnx1` detector (config name), running onnxruntime 1.22+ with the TensorrtExecutionProvider |
 | **Where** | Inside the container, in the detect process. Uses host GPU via the `nvidia` runtime and 5 device passthroughs. |
 | **When** | On every frame that has motion regions above `motion.contour_area` |
-| **What** | Runs the **Frigate+ custom model** (`plus://6ea1f38db36e21f44a1eb1071d9958ed`) on each motion crop. Returns `(class, score, bbox)` for each candidate. |
+| **What** | Runs the **Frigate+ custom model** (`plus://75084bd9a81bf015856526472972bbf6`, `yolonas` 640×640) on each motion crop. Returns `(class, score, bbox)` for each candidate. |
 | **Config** | [`detectors.onnx1:`](config.yml) (`type: onnx`, `device: "Tensorrt"`), [`model:`](config.yml) (the `plus://` URL) |
 | **Why TRT** | The `stable-tensorrt` image + `device: "Tensorrt"` runs the model through TensorRT 10.9.0's optimized kernels. Inference is ~6-8 ms per crop on RTX 5060 Ti, vs ~120 ms on CPU. |
 | **Engine cache** | The TRT engine is **built on first run** (~65 s) and persisted at `trt-cache/tensorrt/ort/trt-engines/` (host: `./trt-cache`, container: `/config/model_cache`). Subsequent runs load the engine in <1 s. |

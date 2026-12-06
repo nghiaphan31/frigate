@@ -230,7 +230,7 @@ detectors:
 #       panoramic sub stream.
 # ----------------------------------------------------------------------------
 model:
-  path: plus://39b585299f7ab184352f285cb8f32c1a
+  path: plus://75084bd9a81bf015856526472972bbf6
 
 # ----------------------------------------------------------------------------
 # motion — pre-filter thresholds (see ARCHITECTURE.md §4.6)
