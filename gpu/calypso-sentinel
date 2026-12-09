@@ -38,6 +38,21 @@ CAS_WAL_DIR = Path(os.environ.get("CAS_WAL_DIR", "/srv/hot/cas_indexes"))
 if not CAS_WAL_DIR.exists():
     CAS_WAL_DIR = Path("/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/CAS_Management/local_ssd/vault/index")
 
+# ─── Post-Incident I/O, Drift & Headless agy Thresholds ──────────────────────
+DIRTY_WARN_MB = float(os.environ.get("CALYPSO_DIRTY_WARN_MB", "192.0"))
+WRITEBACK_WARN_MB = float(os.environ.get("CALYPSO_WRITEBACK_WARN_MB", "128.0"))
+BTRFS_USED_WARN_PCT = float(os.environ.get("CALYPSO_BTRFS_USED_WARN_PCT", "90.0"))
+EXIFTOOL_MAX_PROCS = int(os.environ.get("CALYPSO_EXIFTOOL_MAX_PROCS", "4"))
+VM_DIRTY_BYTES_MAX = int(os.environ.get("CALYPSO_VM_DIRTY_BYTES_MAX", "134217728"))
+EXPECTED_CAS_CORE_CGROUP_PARENT = os.environ.get("CALYPSO_CAS_CGROUP_PARENT", "cas-batch.slice")
+DRIFT_CHECK_INTERVAL_S = int(os.environ.get("CALYPSO_DRIFT_CHECK_INTERVAL_S", "300"))
+AGY_WRAPPERS = (
+    "/usr/local/bin/agy",
+    "/home/nghia-phan/.local/bin/agy",
+    "/home/noemie-phan/.local/bin/agy",
+)
+AGY_USERS = ("nghia-phan", "noemie-phan")
+
 FRIGATE_CAMERAS = [
     "allee_sur_le_cote", "buro", "cuisine", "jardin_arriere",
     "jardin_devant", "piscine_vue_toit", "salon", "vue_entree"
@@ -105,6 +120,13 @@ class SentinelState:
         # D-state dwell tracking (S01: P2 > 2 procs for > 60s, P1 > 15 procs & PSI IO >= 75% for > 300s)
         self.d_procs_gt2_since = None
         self.d_procs_gt15_since = None
+        # Dirty/writeback dwell tracking (>= 60s sustained)
+        self.dirty_high_since = None
+        # Low-frequency drift & agy caches (every 300s)
+        self.last_drift_check_ts = 0.0
+        self.cached_drift_result = (True, [])
+        self.last_agy_check_ts = 0.0
+        self.cached_agy_result = (True, [])
         # GPU fatal debounce — B1: 3 consecutive strikes required
         self.gpu_fatal_strikes    = 0
         self.last_gpu_fatal_time  = 0
@@ -144,21 +166,29 @@ def mqtt_publish(topic, payload, retain=False):
 
 def probe_d_state_procs():
     count = 0
+    d_comms = {}
+    exiftool_count = 0
     try:
         for entry in os.scandir('/proc'):
             if entry.is_dir() and entry.name.isdigit():
                 try:
                     with open(f"/proc/{entry.name}/stat", "r") as f:
                         data = f.read()
+                        l_idx = data.find('(')
                         r_idx = data.rfind(')')
-                        if r_idx != -1 and len(data) > r_idx + 2:
+                        if l_idx != -1 and r_idx != -1 and len(data) > r_idx + 2:
+                            comm = data[l_idx + 1:r_idx]
+                            if comm == "exiftool":
+                                exiftool_count += 1
                             if data[r_idx + 2] == 'D':
                                 count += 1
+                                d_comms[comm] = d_comms.get(comm, 0) + 1
                 except (FileNotFoundError, ProcessLookupError, PermissionError):
                     continue
     except Exception:
         pass
-    return count
+    top_comms = [f"{k}:{v}" for k, v in sorted(d_comms.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+    return count, top_comms, exiftool_count
 
 def probe_psi():
     psi = {"io_full_avg60": 0.0, "memory_full_avg60": 0.0, "cpu_some_avg60": 0.0}
@@ -191,6 +221,8 @@ def probe_psi():
 def probe_swap_and_load():
     load1, _, _ = os.getloadavg()
     swap_used_gib = 0.0
+    dirty_mb = 0.0
+    writeback_mb = 0.0
     try:
         with open("/proc/meminfo", "r") as f:
             mem = {}
@@ -201,15 +233,29 @@ def probe_swap_and_load():
             total_swap = mem.get("SwapTotal", 0)
             free_swap = mem.get("SwapFree", 0)
             swap_used_gib = round((total_swap - free_swap) / (1024 * 1024), 2)
+            dirty_mb = round(mem.get("Dirty", 0) / 1024.0, 1)
+            writeback_mb = round(mem.get("Writeback", 0) / 1024.0, 1)
     except Exception:
         pass
-    return load1, swap_used_gib
+    return load1, swap_used_gib, dirty_mb, writeback_mb
 
 def probe_storage():
     st = os.statvfs('/')
     free_gb = round((st.f_bavail * st.f_frsize) / (1024**3), 1)
     total_gb = round((st.f_blocks * st.f_frsize) / (1024**3), 1)
     used_pct = round(((total_gb - free_gb) / total_gb) * 100, 1) if total_gb > 0 else 0.0
+
+    btrfs_free_gb = 0.0
+    btrfs_used_pct = 0.0
+    if os.path.ismount(str(STORAGE_MOUNT_PATH)):
+        try:
+            bst = os.statvfs(str(STORAGE_MOUNT_PATH))
+            b_free = round((bst.f_bavail * bst.f_frsize) / (1024**3), 1)
+            b_total = round((bst.f_blocks * bst.f_frsize) / (1024**3), 1)
+            btrfs_free_gb = b_free
+            btrfs_used_pct = round(((b_total - b_free) / b_total) * 100, 1) if b_total > 0 else 0.0
+        except Exception:
+            pass
 
     smart_ok = True
     if Path("/dev/nvme0n1").exists():
@@ -221,7 +267,7 @@ def probe_storage():
                     smart_ok = False
             except Exception:
                 pass
-    return free_gb, used_pct, smart_ok
+    return free_gb, used_pct, smart_ok, btrfs_free_gb, btrfs_used_pct
 
 def probe_gpu():
     rc, out = run_cmd([
@@ -266,25 +312,32 @@ def is_storage_pool_ready():
 def probe_nfs():
     """
     Probe local canonical storage health on /mnt/storage (formerly remote NFS probe).
-    Maintains signature (bool, float) and compatibility with MQTT/HA telemetry.
+    Returns (storage_ok, rtt_ms, md127_degraded, md127_sync_action).
     """
     t0 = time.time()
+    md127_degraded = False
+    md127_sync_action = "idle"
     try:
         if not is_storage_pool_ready():
-            return False, -1.0
+            return False, -1.0, False, "unknown"
         # Fast non-blocking check
         os.stat(str(STORAGE_MOUNT_PATH))
         # Check mdstat if RAID array present
         mdstat = Path("/proc/mdstat")
         if mdstat.exists():
             content = mdstat.read_text()
-            if "_" in content:
+            if re.search(r"\[[U_]*_[U_]*\]", content):
+                md127_degraded = True
                 print("[WARNING] mdstat indicates degraded RAID array", file=sys.stderr)
+            for action in ("resync", "recovery", "reshape", "check"):
+                if re.search(rf"\b{action}\s*=", content):
+                    md127_sync_action = action
+                    break
         rtt = round((time.time() - t0) * 1000, 1)
-        return True, rtt
+        return True, rtt, md127_degraded, md127_sync_action
     except Exception as e:
         print(f"[ERROR] Storage probe failed: {e}", file=sys.stderr)
-        return False, -1.0
+        return False, -1.0, md127_degraded, md127_sync_action
 
 def probe_frigate():
     try:
@@ -396,18 +449,21 @@ def probe_failed_systemd_units():
 
 def probe_cas_core_deep():
     """
-    Point 7: Deep probe of cas-core Docker health + all 11 internal supervisord workers.
+    Point 7: Deep probe of cas-core Docker health, CgroupParent, + all 11 internal supervisord workers.
     Auto-restarts any worker in FATAL/BACKOFF/EXITED (5-min cooldown).
     """
     rc_insp, out_insp = run_cmd(
-        ["docker", "inspect", "-f", "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}", "cas-core"],
+        ["docker", "inspect", "-f", "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.HostConfig.CgroupParent}}", "cas-core"],
         timeout_s=3
     )
     if rc_insp != 0 or "|" not in out_insp:
-        return False, ["cas-core:missing"]
-    c_status, c_health = out_insp.split("|", 1)
+        return False, ["cas-core:missing"], ""
+    parts_insp = out_insp.split("|", 2)
+    c_status = parts_insp[0]
+    c_health = parts_insp[1] if len(parts_insp) > 1 else "none"
+    c_cgroup_parent = parts_insp[2] if len(parts_insp) > 2 else ""
     if c_status != "running" or c_health not in ("healthy", "starting"):
-        return False, [f"cas-core:{c_status}/{c_health}"]
+        return False, [f"cas-core:{c_status}/{c_health}"], c_cgroup_parent
 
     rc_sup, out_sup = run_cmd(
         ["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "status"],
@@ -415,7 +471,7 @@ def probe_cas_core_deep():
     )
     # supervisorctl returns non-zero if any process is not RUNNING
     if not out_sup:
-        return False, ["supervisorctl:empty"]
+        return False, ["supervisorctl:empty"], c_cgroup_parent
 
     worker_states = {}
     for line in out_sup.splitlines():
@@ -440,7 +496,146 @@ def probe_cas_core_deep():
             run_cmd(["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "restart", w_name], timeout_s=5)
         state.last_cas_worker_restart_ts = now
 
-    return (len(unhealthy_workers) == 0), unhealthy_workers
+    return (len(unhealthy_workers) == 0), unhealthy_workers, c_cgroup_parent
+
+
+def _read_int_file(path):
+    try:
+        return int(Path(path).read_text(encoding="utf-8").strip())
+    except Exception:
+        return None
+
+
+def probe_io_drift(
+    cas_cgroup_parent="",
+    *,
+    sys_block_dir=Path("/sys/block"),
+    sys_btrfs_dir=Path("/sys/fs/btrfs"),
+    vm_dirty_bytes_path=Path("/proc/sys/vm/dirty_bytes"),
+    check_timer=True,
+):
+    """Detect drift in kernel VM dirty caps, BDI strict_limit, BFQ schedulers, cas-core cgroup, and exiftool timer."""
+    issues = []
+
+    if cas_cgroup_parent and cas_cgroup_parent != EXPECTED_CAS_CORE_CGROUP_PARENT:
+        issues.append(f"cas_core_cgroup:{cas_cgroup_parent}")
+
+    dirty_bytes = _read_int_file(vm_dirty_bytes_path)
+    if dirty_bytes is None or dirty_bytes <= 0 or dirty_bytes > VM_DIRTY_BYTES_MAX:
+        issues.append(f"vm.dirty_bytes:{dirty_bytes}")
+
+    bdi_dirs = []
+    md_bdi = sys_block_dir / "md127" / "bdi"
+    if md_bdi.exists():
+        bdi_dirs.append(("md127", md_bdi))
+    if sys_block_dir.exists():
+        for dm in sorted(sys_block_dir.glob("dm-*")):
+            if (dm / "bdi").exists():
+                bdi_dirs.append((dm.name, dm / "bdi"))
+    if sys_btrfs_dir.exists():
+        for fs_dir in sorted(sys_btrfs_dir.iterdir()):
+            if (fs_dir / "bdi").exists():
+                bdi_dirs.append((f"btrfs:{fs_dir.name[:8]}", fs_dir / "bdi"))
+
+    for label, bdi in bdi_dirs:
+        sl = _read_int_file(bdi / "strict_limit")
+        if sl != 1:
+            issues.append(f"bdi_strict_limit:{label}={sl}")
+        mr = _read_int_file(bdi / "max_ratio")
+        if mr is None or mr > 50:
+            issues.append(f"bdi_max_ratio:{label}={mr}")
+
+    for sd in ("sda", "sdb", "sdc", "sdd", "sde"):
+        sched_path = sys_block_dir / sd / "queue" / "scheduler"
+        if sched_path.exists():
+            try:
+                if "[bfq]" not in sched_path.read_text(encoding="utf-8"):
+                    issues.append(f"scheduler:{sd}!=bfq")
+            except Exception:
+                issues.append(f"scheduler:{sd}:unreadable")
+
+    if check_timer:
+        rc_t, out_t = run_cmd(
+            ["systemctl", "show", "-p", "TimersMonotonic", "-p", "Persistent", "cas-enrich-all@exiftool.timer"],
+            timeout_s=3,
+        )
+        if rc_t == 0 and out_t:
+            props = {}
+            for line in out_t.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    props[k.strip()] = v.strip()
+            if props.get("TimersMonotonic"):
+                issues.append("exiftool_timer:monotonic_drift")
+            if props.get("Persistent", "no") != "no":
+                issues.append(f"exiftool_timer:persistent={props.get('Persistent')}")
+
+    return (len(issues) == 0), issues
+
+
+def probe_agy_health(
+    wrappers=AGY_WRAPPERS,
+    users=AGY_USERS,
+    proc_dir=Path("/proc"),
+):
+    """Verify headless agy wrappers survived auto-updates and user daemons have file-token env active."""
+    issues = []
+    for raw_path in wrappers:
+        p = Path(raw_path)
+        if not p.exists():
+            issues.append(f"agy_wrapper_missing:{raw_path}")
+        elif p.is_symlink():
+            issues.append(f"agy_wrapper_symlink:{raw_path}")
+        elif not os.access(p, os.X_OK):
+            issues.append(f"agy_wrapper_not_exec:{raw_path}")
+        else:
+            try:
+                content = p.read_text(encoding="utf-8", errors="replace")
+                if "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1" not in content:
+                    issues.append(f"agy_wrapper_no_env:{raw_path}")
+            except Exception:
+                issues.append(f"agy_wrapper_unreadable:{raw_path}")
+
+    uid_map = {}
+    for user in users:
+        rc_u, out_u = run_cmd(["systemctl", "--user", "-M", f"{user}@", "is-active", "antigravity-cli-daemon.service"], timeout_s=3)
+        if rc_u != 0 or out_u != "active":
+            issues.append(f"agy_daemon_inactive:{user}:{out_u or 'unknown'}")
+        try:
+            import pwd
+            uid_map[pwd.getpwnam(user).pw_uid] = user
+        except Exception:
+            pass
+
+    seen_users = set()
+    if uid_map and proc_dir.exists():
+        for entry in os.scandir(proc_dir):
+            if not (entry.is_dir() and entry.name.isdigit()):
+                continue
+            try:
+                p_pid = Path(entry.path)
+                uid = p_pid.stat().st_uid
+                user = uid_map.get(uid)
+                if not user:
+                    continue
+                cmdline = (p_pid / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace")
+                if "agy" in cmdline and "remote-control serve" in cmdline:
+                    seen_users.add(user)
+                    env_bytes = (p_pid / "environ").read_bytes()
+                    if b"AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1" not in env_bytes.split(b"\x00"):
+                        issues.append(f"agy_proc_missing_env:{user}:pid={entry.name}")
+                    stat_txt = (p_pid / "stat").read_text(encoding="utf-8", errors="replace")
+                    r_idx = stat_txt.rfind(")")
+                    if r_idx != -1 and len(stat_txt) > r_idx + 2 and stat_txt[r_idx + 2] == "D":
+                        issues.append(f"agy_proc_d_state:{user}:pid={entry.name}")
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+
+    for user in uid_map.values():
+        if user not in seen_users:
+            issues.append(f"agy_proc_missing:{user}")
+
+    return (len(issues) == 0), issues
 
 def load_skip_containers():
     skip = {
@@ -758,13 +953,13 @@ def main():
     while True:
         try:
             # 1. Collect all probes non-blockingly
-            d_procs = probe_d_state_procs()
+            d_procs, d_state_comms, exiftool_procs = probe_d_state_procs()
             psi = probe_psi()
-            load1, swap_used_gib = probe_swap_and_load()
-            nvme_free_gb, nvme_used_pct, smart_ok = probe_storage()
+            load1, swap_used_gib, dirty_mb, writeback_mb = probe_swap_and_load()
+            nvme_free_gb, nvme_used_pct, smart_ok, btrfs_free_gb, btrfs_used_pct = probe_storage()
             gpu_data = probe_gpu()
             soft_xids, fatal_xids = probe_xid()
-            nfs_ok, nfs_rtt = probe_nfs()
+            nfs_ok, nfs_rtt, md127_degraded, md127_sync_action = probe_nfs()
             frigate_ok = probe_frigate()
             cas_wal_mb = probe_cas_sqlite_wal()
             pg_ok, valkey_ok = probe_immich_databases()
@@ -773,13 +968,23 @@ def main():
             net_nodes_ok, asus_ok, asus_age, pi_mpp_ok, pi_mpp_age = probe_network_nodes_backups()
             failed_systemd_units = probe_failed_systemd_units()
             backups_and_timers_ok = (restic_age <= 28.0) and immich_sql_ok and net_nodes_ok and (len(failed_systemd_units) == 0)
-            cas_core_ok, cas_unhealthy_workers = probe_cas_core_deep()
+            cas_core_ok, cas_unhealthy_workers, cas_cgroup_parent = probe_cas_core_deep()
             containers_ok, unhealthy_containers = probe_all_docker_containers()
             systemd_ok, unhealthy_services = probe_systemd_services()
             ha_cross_ok, ha_http_ok, ha_mqtt_ok = probe_ha_cross_watchdog()
 
-            # Frigate self-healing via frigate-stack-watchdog.service (Point 1)
             now_ts = time.time()
+            if now_ts - state.last_drift_check_ts >= DRIFT_CHECK_INTERVAL_S:
+                state.cached_drift_result = probe_io_drift(cas_cgroup_parent)
+                state.last_drift_check_ts = now_ts
+            drift_ok, drift_issues = state.cached_drift_result
+
+            if now_ts - state.last_agy_check_ts >= DRIFT_CHECK_INTERVAL_S:
+                state.cached_agy_result = probe_agy_health()
+                state.last_agy_check_ts = now_ts
+            agy_ok, agy_issues = state.cached_agy_result
+
+            # Frigate self-healing via frigate-stack-watchdog.service (Point 1)
             if not frigate_ok:
                 state.frigate_fail_streak += 1
                 if state.frigate_fail_streak >= 2 and (now_ts - state.last_frigate_watchdog_ts >= 300):
@@ -809,6 +1014,13 @@ def main():
             d_procs_p1 = (state.d_procs_gt15_since is not None and (now_ts - state.d_procs_gt15_since >= 300))
             d_procs_p2 = (state.d_procs_gt2_since is not None and (now_ts - state.d_procs_gt2_since >= 60))
 
+            if (dirty_mb > DIRTY_WARN_MB) or (writeback_mb > WRITEBACK_WARN_MB):
+                if state.dirty_high_since is None:
+                    state.dirty_high_since = now_ts
+            else:
+                state.dirty_high_since = None
+            dirty_p2 = (state.dirty_high_since is not None and (now_ts - state.dirty_high_since >= 60))
+
             ha_down_p1 = (state.ha_down_since is not None and (now_ts - state.ha_down_since >= 180))
             frigate_down_p1 = (state.frigate_fail_streak >= 3)
 
@@ -818,7 +1030,7 @@ def main():
                 state.gpu_fatal_strikes = 0
 
             # Check P1 conditions
-            if (state.gpu_fatal_strikes >= 3) or d_procs_p1 or frigate_down_p1 or (state.nfs_tripped) or ha_down_p1:
+            if (state.gpu_fatal_strikes >= 3) or d_procs_p1 or frigate_down_p1 or (state.nfs_tripped) or ha_down_p1 or md127_degraded:
                 severity = "P1"
                 status = "CRITICAL"
                 if state.gpu_fatal_strikes >= 3:
@@ -828,7 +1040,12 @@ def main():
             elif (
                 (not frigate_ok)
                 or d_procs_p2
+                or dirty_p2
                 or (nvme_used_pct > 85.0)
+                or (btrfs_used_pct > BTRFS_USED_WARN_PCT)
+                or (exiftool_procs > EXIFTOOL_MAX_PROCS)
+                or (not drift_ok)
+                or (not agy_ok)
                 or (not smart_ok)
                 or (not valkey_ok)
                 or (restic_age > 28.0)
@@ -865,7 +1082,11 @@ def main():
                 "storage": {
                     "nvme_free_gb": nvme_free_gb,
                     "nvme_used_pct": nvme_used_pct,
+                    "btrfs_free_gb": btrfs_free_gb,
+                    "btrfs_used_pct": btrfs_used_pct,
                     "smart_healthy": smart_ok,
+                    "md127_degraded": md127_degraded,
+                    "md127_sync_action": md127_sync_action,
                     "storage_video_online": nfs_ok,
                     "nfs_video_online": nfs_ok,
                     "nfs_rtt_ms": nfs_rtt
@@ -873,6 +1094,9 @@ def main():
                 "kernel": {
                     "load_1m": load1,
                     "d_state_procs": d_procs,
+                    "d_state_comms": d_state_comms,
+                    "dirty_mb": dirty_mb,
+                    "writeback_mb": writeback_mb,
                     "swap_used_gib": swap_used_gib,
                     "psi_io_avg60": psi["io_full_avg60"],
                     "psi_mem_avg60": psi["memory_full_avg60"]
@@ -880,7 +1104,13 @@ def main():
                 "workloads": {
                     "frigate_detector_alive": frigate_ok,
                     "cas_core_healthy": cas_core_ok,
+                    "cas_core_cgroup_parent": cas_cgroup_parent,
                     "cas_unhealthy_workers": cas_unhealthy_workers,
+                    "exiftool_procs": exiftool_procs,
+                    "io_drift_ok": drift_ok,
+                    "drift_issues": drift_issues,
+                    "agy_daemons_ok": agy_ok,
+                    "agy_issues": agy_issues,
                     "docker_containers_ok": containers_ok,
                     "unhealthy_containers": unhealthy_containers,
                     "systemd_services_ok": systemd_ok,

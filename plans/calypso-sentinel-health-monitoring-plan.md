@@ -1467,3 +1467,21 @@ echo "=== RÉSULTATS : ${PASS} tests réussis, ${FAIL} tests échoués ==="
 [ "$FAIL" -eq 0 ] && echo "✅ TOUS LES TESTS SENTINEL ONT RÉUSSI AVEC SUCCÈS" || { echo "❌ DES TESTS ONT ÉCHOUÉ — Vérifier les logs ci-dessus"; exit 1; }
 ```
 
+---
+
+## 9. Addendum 2026-12-09 : Sondes Anti-Dérive I/O, RAID6, Dirty-Pages et `agy` Headless
+
+Suite à l'incident du 2026-12-09 (`balance_dirty_pages` + saturation RAID6 Btrfs + régression `agy` v1.5.27), `gpu/calypso-sentinel` expose dans le payload MQTT `calypso/sentinel/state` (attributs de `sensor.calypso_sentinel_status`, sans ajout d'entités HA superflues) :
+
+* **Cycle 15s (sans surcoût syscall) :**
+  * `kernel.dirty_mb` / `kernel.writeback_mb` (`/proc/meminfo`) : escalade `P2` si `> 192 MiB` (`dirty`) ou `> 128 MiB` (`writeback`) soutenus ≥ 60s.
+  * `kernel.d_state_comms` et `workloads.exiftool_procs` (`/proc/<pid>/stat`) : escalade `P2` si `exiftool_procs > 4`.
+  * `storage.btrfs_free_gb` / `storage.btrfs_used_pct` (`/mnt/storage`) : escalade `P2` si `> 90%`.
+  * `storage.md127_degraded` / `storage.md127_sync_action` (`/proc/mdstat`) : escalade `P1` si matrice dégradée (`_`).
+  * `workloads.cas_core_cgroup_parent` (`docker inspect cas-core`).
+* **Cycle 300s (audit de dérive) :**
+  * `workloads.io_drift_ok` / `workloads.drift_issues` : vérifie `cas-core` dans `cas-batch.slice`, `vm.dirty_bytes <= 134217728`, `strict_limit=1` et `max_ratio <= 50` sur `md127`, `dm-*` et `btrfs-*`, ordonnanceur `[bfq]` sur `sd[a-e]`, et cadence non-monotone (`Persistent=no`) de `cas-enrich-all@exiftool.timer`.
+  * `workloads.agy_daemons_ok` / `workloads.agy_issues` : vérifie que `/usr/local/bin/agy`, `~nghia-phan/.local/bin/agy` et `~noemie-phan/.local/bin/agy` restent des scripts wrappers (pas de symlink écrasé) avec `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, et que les démons `antigravity-cli-daemon.service` des deux utilisateurs sont actifs avec cette variable dans `/proc/<pid>/environ`.
+* **Tests unitaires :** `tests/test_calypso_sentinel_probes.py` (`pytest -v`).
+
+
