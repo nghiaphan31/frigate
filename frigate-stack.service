@@ -1,8 +1,9 @@
 [Unit]
 Description=Frigate NVR — bring up the container and validate the pipeline
 Documentation=file:///home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/STARTUP.md
-After=docker.service network-online.target nvidia-persistenced.service local-fs.target
+After=docker.service network-online.target nvidia-persistenced.service local-fs.target mnt-storage.mount
 Requires=docker.service
+RequiresMountsFor=/mnt/storage
 Wants=network-online.target nvidia-persistenced.service
 StartLimitIntervalSec=600
 StartLimitBurst=3
@@ -12,6 +13,7 @@ Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate
 ExecStart=/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/bring-up.sh
+ExecStop=/usr/bin/docker compose -f docker-compose.calypso.yml stop -t 20
 EnvironmentFile=/home/nghia-phan/AGENTIC_DEVELOPMENT_PROJECTS/APPLICATION-PROJECTS/frigate/.env
 EnvironmentFile=-/etc/calypso-gpu.env
 Nice=-10
@@ -28,6 +30,7 @@ StandardError=journal
 # old policy conflated exit-1 (steps FAIL) with success.
 SuccessExitStatus=0
 TimeoutStartSec=420
+TimeoutStopSec=45
 Restart=no
 
 [Install]
