@@ -215,3 +215,9 @@ def test_probe_cas_core_deep_respects_skip_workers(tmp_path: Path) -> None:
         assert ok is False
         assert unhealthy == ["cas-vector-worker:STOPPED"]
         assert any("restart" in cmd for cmd in calls)
+
+
+def test_expected_immich_microservices_registered() -> None:
+    sentinel = _load_sentinel()
+    assert "cas-immich-microservices" in sentinel.EXPECTED_DOCKER_CONTAINERS
+    assert "cas-immich-microservices" in sentinel.STORAGE_DEPENDENT_CONTAINERS

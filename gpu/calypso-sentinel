@@ -26,7 +26,13 @@ MQTT_AVAIL_TOPIC  = "calypso/sentinel/availability"
 
 STORAGE_MOUNT_PATH = Path("/mnt/storage")
 STORAGE_CANARY_PATH = STORAGE_MOUNT_PATH / ".storage_pool_ready"
-STORAGE_DEPENDENT_CONTAINERS = {"frigate", "calypso-samba", "cas-core", "cas-immich-server"}
+STORAGE_DEPENDENT_CONTAINERS = {
+    "frigate",
+    "calypso-samba",
+    "cas-core",
+    "cas-immich-server",
+    "cas-immich-microservices",
+}
 SKIP_CONTAINERS_FILE = Path("/etc/calypso-sentinel-skip-containers")
 SKIP_WORKERS_FILE = Path("/etc/calypso-sentinel-skip-workers")
 REBOOT_HISTORY_FILE = Path("/var/lib/calypso-watchdog/gpu_reboot_history")
@@ -81,6 +87,7 @@ EXPECTED_DOCKER_CONTAINERS = [
     "frigate",
     "cas-core",
     "cas-immich-server",
+    "cas-immich-microservices",
     "cas-immich-ml",
     "cas-immich-database",
     "cas-immich-redis",
