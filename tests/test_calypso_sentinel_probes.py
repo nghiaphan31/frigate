@@ -221,3 +221,55 @@ def test_expected_immich_microservices_registered() -> None:
     sentinel = _load_sentinel()
     assert "cas-immich-microservices" in sentinel.EXPECTED_DOCKER_CONTAINERS
     assert "cas-immich-microservices" in sentinel.STORAGE_DEPENDENT_CONTAINERS
+
+
+def test_probe_broker_governance_prunes_stale_leases_and_checks_slices(tmp_path: Path) -> None:
+    import json
+    sentinel = _load_sentinel()
+    locks = tmp_path / "calypso-locks"
+    locks.mkdir()
+    os.chmod(locks, 0o2775)
+    cg = tmp_path / "cgroup"
+    for sl in ("calypso-rt.slice", "calypso-interactive.slice", "calypso-llm.slice", "cas-batch.slice"):
+        (cg / sl).mkdir(parents=True)
+    proc = tmp_path / "proc"
+    proc.mkdir()
+
+    ledger = locks / "gpu-ledger.json"
+    ledger.write_text(
+        json.dumps(
+            {
+                "leases": [
+                    {
+                        "workload": "dead-job",
+                        "pid": 888888,
+                        "proc_starttime": "123",
+                        "vram_mb": 4096,
+                        "acquired_at": "2026-12-13T18:00:00+00:00",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok, issues = sentinel.probe_broker_governance(
+        locks_dir=locks,
+        cgroup_root=cg,
+        proc_dir=proc,
+        check_systemd=False,
+        now_ts=1797188400.0,  # ~2026-12-13T19:00:00Z -> >60s old
+    )
+    assert ok is False
+    assert "gpu_ledger_pruned_stale:dead-job:888888" in issues
+    assert json.loads(ledger.read_text(encoding="utf-8"))["leases"] == []
+
+    # Re-run now that stale lease was pruned -> clean
+    ok2, issues2 = sentinel.probe_broker_governance(
+        locks_dir=locks,
+        cgroup_root=cg,
+        proc_dir=proc,
+        check_systemd=False,
+        now_ts=1797188400.0,
+    )
+    assert ok2 is True
+    assert issues2 == []

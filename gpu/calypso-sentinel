@@ -594,6 +594,83 @@ def probe_io_drift(
     return (len(issues) == 0), issues
 
 
+def probe_broker_governance(
+    *,
+    locks_dir=Path("/run/calypso-locks"),
+    cgroup_root=Path("/sys/fs/cgroup"),
+    proc_dir=Path("/proc"),
+    check_systemd=True,
+    now_ts=None,
+):
+    """Verify /run/calypso-locks (2775), cgroup v2 slices, and prune stale gpu-ledger leases (>60s)."""
+    import fcntl
+    import stat as _stat
+    issues = []
+    if not locks_dir.is_dir():
+        issues.append(f"locks_dir_missing:{locks_dir}")
+    else:
+        mode = _stat.S_IMODE(locks_dir.stat().st_mode)
+        if mode != 0o2775:
+            issues.append(f"locks_dir_mode:{oct(mode)}")
+
+        ledger_path = locks_dir / "gpu-ledger.json"
+        if ledger_path.is_file():
+            lock_path = locks_dir / "gpu-ledger.lock"
+            try:
+                now_dt = datetime.fromtimestamp(now_ts, tz=timezone.utc) if now_ts is not None else datetime.now(timezone.utc)
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o664)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+                    leases = raw.get("leases", [])
+                    kept = []
+                    changed = False
+                    for lease in leases:
+                        pid = lease.get("pid")
+                        expected_st = str(lease.get("proc_starttime", ""))
+                        stat_p = proc_dir / str(pid) / "stat"
+                        alive = False
+                        if isinstance(pid, int) and expected_st and stat_p.is_file():
+                            _, sep, rest = stat_p.read_text(encoding="utf-8", errors="ignore").rpartition(") ")
+                            fields = rest.split() if sep else []
+                            if len(fields) > 19 and fields[19] == expected_st:
+                                alive = True
+                        if alive:
+                            kept.append(lease)
+                            continue
+                        age_s = 999.0
+                        acq = lease.get("acquired_at")
+                        if acq:
+                            try:
+                                age_s = (now_dt - datetime.fromisoformat(acq).astimezone(timezone.utc)).total_seconds()
+                            except Exception:
+                                pass
+                        if age_s > 60.0:
+                            changed = True
+                            issues.append(f"gpu_ledger_pruned_stale:{lease.get('workload', 'unknown')}:{pid}")
+                        else:
+                            kept.append(lease)
+                    if changed:
+                        ledger_path.write_text(json.dumps({"leases": kept}, sort_keys=True) + "\n", encoding="utf-8")
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+            except Exception as e:
+                issues.append(f"gpu_ledger_error:{e}")
+
+    for sl in ("calypso-rt.slice", "calypso-interactive.slice", "calypso-llm.slice", "cas-batch.slice"):
+        if not (cgroup_root / sl).is_dir():
+            issues.append(f"slice_missing:{sl}")
+
+    if check_systemd:
+        for unit, expected_sl in (("calypso-sentinel.service", "calypso-rt.slice"), ("ollama.service", "calypso-llm.slice")):
+            rc_s, out_s = run_cmd(["systemctl", "show", unit, "-p", "Slice", "--value"], timeout_s=3)
+            if rc_s == 0 and out_s.strip() and out_s.strip() != expected_sl:
+                issues.append(f"unit_slice:{unit}={out_s.strip()}")
+
+    return (len(issues) == 0), issues
+
+
 def probe_agy_health(
     wrappers=AGY_WRAPPERS,
     users=AGY_USERS,
@@ -996,7 +1073,9 @@ def main():
 
             now_ts = time.time()
             if now_ts - state.last_drift_check_ts >= DRIFT_CHECK_INTERVAL_S:
-                state.cached_drift_result = probe_io_drift(cas_cgroup_parent)
+                ok_io, io_issues = probe_io_drift(cas_cgroup_parent)
+                ok_gov, gov_issues = probe_broker_governance()
+                state.cached_drift_result = (ok_io and ok_gov, io_issues + gov_issues)
                 state.last_drift_check_ts = now_ts
             drift_ok, drift_issues = state.cached_drift_result
 
