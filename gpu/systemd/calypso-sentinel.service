@@ -6,6 +6,7 @@ RequiresMountsFor=/mnt/storage
 
 [Service]
 Type=simple
+Slice=calypso-rt.slice
 ExecStart=/usr/local/bin/calypso-sentinel
 EnvironmentFile=-/etc/calypso-gpu.env
 StateDirectory=calypso-watchdog
