@@ -1482,6 +1482,9 @@ Suite à l'incident du 2026-12-09 (`balance_dirty_pages` + saturation RAID6 Btrf
 * **Cycle 300s (audit de dérive) :**
   * `workloads.io_drift_ok` / `workloads.drift_issues` : vérifie `cas-core` dans `cas-batch.slice`, `vm.dirty_bytes <= 134217728`, `strict_limit=1` et `max_ratio <= 50` sur `md127`, `dm-*` et `btrfs-*`, ordonnanceur `[bfq]` sur `sd[a-e]`, et cadence non-monotone (`Persistent=no`) de `cas-enrich-all@exiftool.timer`.
   * `workloads.agy_daemons_ok` / `workloads.agy_issues` : vérifie que `/usr/local/bin/agy`, `~nghia-phan/.local/bin/agy` et `~noemie-phan/.local/bin/agy` restent des scripts wrappers (pas de symlink écrasé) avec `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`, et que les démons `antigravity-cli-daemon.service` des deux utilisateurs sont actifs avec cette variable dans `/proc/<pid>/environ`.
-* **Tests unitaires :** `tests/test_calypso_sentinel_probes.py` (`pytest -v`).
+* **Suspension volontaire de workers (`WP-P0.1`) :**
+  * `/etc/calypso-sentinel-skip-workers` (constante `SKIP_WORKERS_FILE`) permet de suspendre certains workers `supervisord` de `cas-core` (ex. `cas-vector-worker`) sans déclencher d'auto-restart dans `probe_cas_core_deep()`.
+  * `install-gpu-calypso.sh` installe désormais `gpu/calypso-sentinel`, `gpu/cas-gpu-gate.sh` et `gpu/systemd/calypso-sentinel.service` afin de préserver la reproductibilité entre le dépôt et `/usr/local/bin/`.
+* **Tests unitaires :** `tests/test_calypso_sentinel_probes.py` (`pytest -q tests/test_calypso_sentinel_probes.py`).
 
 

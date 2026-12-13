@@ -28,6 +28,7 @@ STORAGE_MOUNT_PATH = Path("/mnt/storage")
 STORAGE_CANARY_PATH = STORAGE_MOUNT_PATH / ".storage_pool_ready"
 STORAGE_DEPENDENT_CONTAINERS = {"frigate", "calypso-samba", "cas-core", "cas-immich-server"}
 SKIP_CONTAINERS_FILE = Path("/etc/calypso-sentinel-skip-containers")
+SKIP_WORKERS_FILE = Path("/etc/calypso-sentinel-skip-workers")
 REBOOT_HISTORY_FILE = Path("/var/lib/calypso-watchdog/gpu_reboot_history")
 RESTIC_STATUS_FILE  = Path("/home/nghia-phan/restic/status.json")
 RESTIC_LOCK_FILE    = Path("/tmp/restic_calypso_backup.lock")
@@ -479,8 +480,21 @@ def probe_cas_core_deep():
         if len(parts) >= 2:
             worker_states[parts[0]] = parts[1]
 
+    skip_workers = set()
+    if SKIP_WORKERS_FILE.exists():
+        try:
+            skip_workers = {
+                line.strip()
+                for line in SKIP_WORKERS_FILE.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            }
+        except Exception:
+            pass
+
     unhealthy_workers = []
     for w in CAS_EXPECTED_WORKERS:
+        if w in skip_workers:
+            continue
         st = worker_states.get(w, "MISSING")
         if st == "RUNNING" or st == "STARTING":
             continue

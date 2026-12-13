@@ -165,3 +165,53 @@ def test_probe_nfs_detects_degraded_and_resync(tmp_path: Path) -> None:
         assert ok is True
         assert degraded is True
         assert sync_action == "recovery"
+
+
+def test_probe_cas_core_deep_respects_skip_workers(tmp_path: Path) -> None:
+    sentinel = _load_sentinel()
+    skip_file = tmp_path / "skip_workers"
+    skip_file.write_text("# manual pause\ncas-vector-worker\n", encoding="utf-8")
+
+    # Build minimal supervisorctl output: all expected workers RUNNING except cas-vector-worker STOPPED
+    sup_lines = []
+    for w in sentinel.CAS_EXPECTED_WORKERS:
+        status = "STOPPED" if w == "cas-vector-worker" else "RUNNING"
+        sup_lines.append(f"{w:24s} {status}   pid 123, uptime 0:10:00")
+    sup_out = "\n".join(sup_lines)
+
+    fake_state = mock.MagicMock(cas_workers_paused=False, last_cas_worker_restart_ts=0.0)
+
+    def _fake_run_cmd(cmd, timeout_s=5):
+        if cmd[:2] == ["docker", "inspect"]:
+            return 0, "running|healthy|cas-batch.slice"
+        if cmd[:2] == ["docker", "exec"] and "status" in cmd:
+            return 3, sup_out
+        raise AssertionError(f"Unexpected command called (restart should be skipped): {cmd}")
+
+    with mock.patch.object(sentinel, "SKIP_WORKERS_FILE", skip_file), mock.patch.object(
+        sentinel, "state", fake_state
+    ), mock.patch.object(sentinel, "run_cmd", side_effect=_fake_run_cmd):
+        ok, unhealthy, cgroup_parent = sentinel.probe_cas_core_deep()
+        assert ok is True
+        assert unhealthy == []
+        assert cgroup_parent == "cas-batch.slice"
+
+    # Without skip_workers file, STOPPED cas-vector-worker is flagged unhealthy
+    missing_skip = tmp_path / "nonexistent_skip_workers"
+    calls = []
+
+    def _fake_run_cmd_no_skip(cmd, timeout_s=5):
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "inspect"]:
+            return 0, "running|healthy|cas-batch.slice"
+        if cmd[:2] == ["docker", "exec"] and "status" in cmd:
+            return 3, sup_out
+        return 0, "restarted"
+
+    with mock.patch.object(sentinel, "SKIP_WORKERS_FILE", missing_skip), mock.patch.object(
+        sentinel, "state", fake_state
+    ), mock.patch.object(sentinel, "run_cmd", side_effect=_fake_run_cmd_no_skip):
+        ok, unhealthy, _ = sentinel.probe_cas_core_deep()
+        assert ok is False
+        assert unhealthy == ["cas-vector-worker:STOPPED"]
+        assert any("restart" in cmd for cmd in calls)

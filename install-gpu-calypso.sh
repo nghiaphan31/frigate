@@ -35,6 +35,8 @@ install -m 0755 -o root -g root "$GPU_DIR/gpu-recovery.sh" /usr/local/bin/gpu-re
 install -m 0755 -o root -g root "$GPU_DIR/gpu-watchdog.sh" /usr/local/bin/gpu-watchdog.sh
 install -m 0755 -o root -g root "$GPU_DIR/gpu-usage-logger.sh" /usr/local/bin/gpu-usage-logger.sh
 install -m 0755 -o root -g root "$GPU_DIR/gpu-throttle.sh" /usr/local/bin/gpu-throttle.sh
+install -m 0755 -o root -g root "$GPU_DIR/calypso-sentinel" /usr/local/bin/calypso-sentinel
+install -m 0755 -o root -g root "$GPU_DIR/cas-gpu-gate.sh" /usr/local/bin/cas-gpu-gate.sh
 echo "  -> scripts installed in /usr/local/bin"
 
 # 4. Systemd units
@@ -46,6 +48,7 @@ install -m 0644 -o root -g root "$GPU_DIR/systemd/cas-immich-ml.timer" /etc/syst
 install -m 0644 -o root -g root "$GPU_DIR/systemd/cas-core.service" /etc/systemd/system/cas-core.service
 install -m 0644 -o root -g root "$GPU_DIR/systemd/cas-core.timer" /etc/systemd/system/cas-core.timer
 install -m 0644 -o root -g root "$GPU_DIR/systemd/demucs.service" /etc/systemd/system/demucs.service
+install -m 0644 -o root -g root "$GPU_DIR/systemd/calypso-sentinel.service" /etc/systemd/system/calypso-sentinel.service
 echo "  -> systemd units installed"
 
 # 5. Logrotate & log files
