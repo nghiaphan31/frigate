@@ -29,7 +29,8 @@ STORAGE_CANARY_PATH = STORAGE_MOUNT_PATH / ".storage_pool_ready"
 STORAGE_DEPENDENT_CONTAINERS = {
     "frigate",
     "calypso-samba",
-    "cas-core",
+    "cas-web",
+    "cas-worker",
     "cas-immich-server",
     "cas-immich-microservices",
 }
@@ -52,6 +53,8 @@ BTRFS_USED_WARN_PCT = float(os.environ.get("CALYPSO_BTRFS_USED_WARN_PCT", "90.0"
 EXIFTOOL_MAX_PROCS = int(os.environ.get("CALYPSO_EXIFTOOL_MAX_PROCS", "4"))
 VM_DIRTY_BYTES_MAX = int(os.environ.get("CALYPSO_VM_DIRTY_BYTES_MAX", "134217728"))
 EXPECTED_CAS_CORE_CGROUP_PARENT = os.environ.get("CALYPSO_CAS_CGROUP_PARENT", "cas-batch.slice")
+EXPECTED_CAS_WEB_CGROUP_PARENT = os.environ.get("CALYPSO_CAS_WEB_CGROUP_PARENT", "calypso-interactive.slice")
+EXPECTED_CAS_WORKER_CGROUP_PARENT = os.environ.get("CALYPSO_CAS_WORKER_CGROUP_PARENT", "cas-batch.slice")
 DRIFT_CHECK_INTERVAL_S = int(os.environ.get("CALYPSO_DRIFT_CHECK_INTERVAL_S", "300"))
 AGY_WRAPPERS = (
     "/usr/local/bin/agy",
@@ -65,27 +68,33 @@ FRIGATE_CAMERAS = [
     "jardin_devant", "piscine_vue_toit", "salon", "vue_entree"
 ]
 
-# GPU workers to suspend in cas-core when VRAM is critically low
-# cas-docling-worker added (confirmed running via supervisorctl live check)
+# GPU workers to suspend in cas-worker when VRAM is critically low
 CAS_GPU_WORKERS = ["cas-visual-worker", "cas-vector-worker", "cas-docling-worker"]
 
-CAS_EXPECTED_WORKERS = [
-    "cas-docling-worker",
+CAS_WEB_PROGRAMS = [
     "cas-graph-ui",
-    "cas-immich-poll",
-    "cas-maintain-poll",
     "cas-rag-api",
     "cas-timeline-ui",
-    "cas-vector-worker",
-    "cas-visual-worker",
     "cas-web-drop",
     "cas-webdav",
     "immich-webhook",
 ]
 
+CAS_WORKER_PROGRAMS = [
+    "cas-docling-worker",
+    "cas-immich-poll",
+    "cas-maintain-poll",
+    "cas-vector-worker",
+    "cas-visual-worker",
+    "cas-worker-rpc",
+]
+
+CAS_EXPECTED_WORKERS = CAS_WEB_PROGRAMS + CAS_WORKER_PROGRAMS
+
 EXPECTED_DOCKER_CONTAINERS = [
     "frigate",
-    "cas-core",
+    "cas-web",
+    "cas-worker",
     "cas-immich-server",
     "cas-immich-microservices",
     "cas-immich-ml",
@@ -457,36 +466,9 @@ def probe_failed_systemd_units():
 
 def probe_cas_core_deep():
     """
-    Point 7: Deep probe of cas-core Docker health, CgroupParent, + all 11 internal supervisord workers.
-    Auto-restarts any worker in FATAL/BACKOFF/EXITED (5-min cooldown).
+    Point 7: Deep probe of cas-web & cas-worker Docker health, CgroupParents, + all 12 supervisord programs.
+    Auto-restarts any program in FATAL/BACKOFF/EXITED (5-min cooldown), respecting SKIP_WORKERS_FILE.
     """
-    rc_insp, out_insp = run_cmd(
-        ["docker", "inspect", "-f", "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.HostConfig.CgroupParent}}", "cas-core"],
-        timeout_s=3
-    )
-    if rc_insp != 0 or "|" not in out_insp:
-        return False, ["cas-core:missing"], ""
-    parts_insp = out_insp.split("|", 2)
-    c_status = parts_insp[0]
-    c_health = parts_insp[1] if len(parts_insp) > 1 else "none"
-    c_cgroup_parent = parts_insp[2] if len(parts_insp) > 2 else ""
-    if c_status != "running" or c_health not in ("healthy", "starting"):
-        return False, [f"cas-core:{c_status}/{c_health}"], c_cgroup_parent
-
-    rc_sup, out_sup = run_cmd(
-        ["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "status"],
-        timeout_s=4
-    )
-    # supervisorctl returns non-zero if any process is not RUNNING
-    if not out_sup:
-        return False, ["supervisorctl:empty"], c_cgroup_parent
-
-    worker_states = {}
-    for line in out_sup.splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            worker_states[parts[0]] = parts[1]
-
     skip_workers = set()
     if SKIP_WORKERS_FILE.exists():
         try:
@@ -499,25 +481,61 @@ def probe_cas_core_deep():
             pass
 
     unhealthy_workers = []
-    for w in CAS_EXPECTED_WORKERS:
-        if w in skip_workers:
+    cgroups = {"cas-web": "", "cas-worker": ""}
+    restarts = []
+
+    specs = (
+        ("cas-web", "/app/docker/cas-core/supervisord.web.conf", CAS_WEB_PROGRAMS),
+        ("cas-worker", "/app/docker/cas-core/supervisord.worker.conf", CAS_WORKER_PROGRAMS),
+    )
+    for cname, sup_conf, programs in specs:
+        rc_insp, out_insp = run_cmd(
+            ["docker", "inspect", "-f", "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}|{{.HostConfig.CgroupParent}}", cname],
+            timeout_s=3,
+        )
+        if rc_insp != 0 or "|" not in out_insp:
+            unhealthy_workers.append(f"{cname}:missing")
             continue
-        st = worker_states.get(w, "MISSING")
-        if st == "RUNNING" or st == "STARTING":
+        parts_insp = out_insp.split("|", 2)
+        c_status = parts_insp[0]
+        c_health = parts_insp[1] if len(parts_insp) > 1 else "none"
+        cgroups[cname] = parts_insp[2] if len(parts_insp) > 2 else ""
+        if c_status != "running" or c_health not in ("healthy", "starting"):
+            unhealthy_workers.append(f"{cname}:{c_status}/{c_health}")
             continue
-        if st == "STOPPED" and state.cas_workers_paused and (w in CAS_GPU_WORKERS):
+
+        _, out_sup = run_cmd(
+            ["docker", "exec", cname, "supervisorctl", "-c", sup_conf, "status"],
+            timeout_s=4,
+        )
+        if not out_sup:
+            unhealthy_workers.append(f"{cname}:supervisorctl:empty")
             continue
-        unhealthy_workers.append(f"{w}:{st}")
+        worker_states = {}
+        for line in out_sup.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                worker_states[parts[0]] = parts[1]
+
+        for w in programs:
+            if w in skip_workers:
+                continue
+            st = worker_states.get(w, "MISSING")
+            if st in ("RUNNING", "STARTING"):
+                continue
+            if st == "STOPPED" and state.cas_workers_paused and (w in CAS_GPU_WORKERS):
+                continue
+            unhealthy_workers.append(f"{w}:{st}")
+            restarts.append((cname, sup_conf, w))
 
     now = time.time()
-    if unhealthy_workers and (now - state.last_cas_worker_restart_ts >= 300):
-        for item in unhealthy_workers:
-            w_name = item.split(":", 1)[0]
-            print(f"[WARN] Restarting unhealthy cas-core worker {item}...", file=sys.stderr)
-            run_cmd(["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "restart", w_name], timeout_s=5)
+    if restarts and (now - state.last_cas_worker_restart_ts >= 300):
+        for cname, sup_conf, w_name in restarts:
+            print(f"[WARN] Restarting unhealthy {cname} program {w_name}...", file=sys.stderr)
+            run_cmd(["docker", "exec", cname, "supervisorctl", "-c", sup_conf, "restart", w_name], timeout_s=5)
         state.last_cas_worker_restart_ts = now
 
-    return (len(unhealthy_workers) == 0), unhealthy_workers, c_cgroup_parent
+    return (len(unhealthy_workers) == 0), unhealthy_workers, cgroups["cas-worker"], cgroups["cas-web"]
 
 
 def _read_int_file(path):
@@ -530,16 +548,19 @@ def _read_int_file(path):
 def probe_io_drift(
     cas_cgroup_parent="",
     *,
+    cas_web_cgroup_parent="",
     sys_block_dir=Path("/sys/block"),
     sys_btrfs_dir=Path("/sys/fs/btrfs"),
     vm_dirty_bytes_path=Path("/proc/sys/vm/dirty_bytes"),
     check_timer=True,
 ):
-    """Detect drift in kernel VM dirty caps, BDI strict_limit, BFQ schedulers, cas-core cgroup, and exiftool timer."""
+    """Detect drift in kernel VM dirty caps, BDI strict_limit, BFQ schedulers, cas-web/cas-worker cgroups, and exiftool timer."""
     issues = []
 
-    if cas_cgroup_parent and cas_cgroup_parent != EXPECTED_CAS_CORE_CGROUP_PARENT:
+    if cas_cgroup_parent and cas_cgroup_parent != EXPECTED_CAS_WORKER_CGROUP_PARENT:
         issues.append(f"cas_core_cgroup:{cas_cgroup_parent}")
+    if cas_web_cgroup_parent and cas_web_cgroup_parent != EXPECTED_CAS_WEB_CGROUP_PARENT:
+        issues.append(f"cas_web_cgroup:{cas_web_cgroup_parent}")
 
     dirty_bytes = _read_int_file(vm_dirty_bytes_path)
     if dirty_bytes is None or dirty_bytes <= 0 or dirty_bytes > VM_DIRTY_BYTES_MAX:
@@ -941,7 +962,7 @@ def handle_vram_and_batch(gpu_data):
         # 2. Stop CAS workers if still tight
         if not state.cas_workers_paused:
             print("[WARN] VRAM < 2000 MiB. Suspending CAS batch workers...", file=sys.stderr)
-            run_cmd(["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "stop", *CAS_GPU_WORKERS], timeout_s=5)
+            run_cmd(["docker", "exec", "cas-worker", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.worker.conf", "stop", *CAS_GPU_WORKERS], timeout_s=5)
             state.cas_workers_paused = True
 
     # Hard Circuit: Pause Immich ML
@@ -959,7 +980,7 @@ def handle_vram_and_batch(gpu_data):
 
     if state.cas_workers_paused and vram_free >= 4000:
         print("[INFO] Resuming CAS batch workers...", file=sys.stderr)
-        run_cmd(["docker", "exec", "cas-core", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.conf", "start", *CAS_GPU_WORKERS], timeout_s=5)
+        run_cmd(["docker", "exec", "cas-worker", "supervisorctl", "-c", "/app/docker/cas-core/supervisord.worker.conf", "start", *CAS_GPU_WORKERS], timeout_s=5)
         state.cas_workers_paused = False
 
 def handle_nfs_circuit(nfs_ok):
@@ -1066,14 +1087,14 @@ def main():
             net_nodes_ok, asus_ok, asus_age, pi_mpp_ok, pi_mpp_age = probe_network_nodes_backups()
             failed_systemd_units = probe_failed_systemd_units()
             backups_and_timers_ok = (restic_age <= 28.0) and immich_sql_ok and net_nodes_ok and (len(failed_systemd_units) == 0)
-            cas_core_ok, cas_unhealthy_workers, cas_cgroup_parent = probe_cas_core_deep()
+            cas_core_ok, cas_unhealthy_workers, cas_cgroup_parent, cas_web_cgroup_parent = probe_cas_core_deep()
             containers_ok, unhealthy_containers = probe_all_docker_containers()
             systemd_ok, unhealthy_services = probe_systemd_services()
             ha_cross_ok, ha_http_ok, ha_mqtt_ok = probe_ha_cross_watchdog()
 
             now_ts = time.time()
             if now_ts - state.last_drift_check_ts >= DRIFT_CHECK_INTERVAL_S:
-                ok_io, io_issues = probe_io_drift(cas_cgroup_parent)
+                ok_io, io_issues = probe_io_drift(cas_cgroup_parent, cas_web_cgroup_parent=cas_web_cgroup_parent)
                 ok_gov, gov_issues = probe_broker_governance()
                 state.cached_drift_result = (ok_io and ok_gov, io_issues + gov_issues)
                 state.last_drift_check_ts = now_ts
@@ -1205,6 +1226,8 @@ def main():
                     "frigate_detector_alive": frigate_ok,
                     "cas_core_healthy": cas_core_ok,
                     "cas_core_cgroup_parent": cas_cgroup_parent,
+                    "cas_web_cgroup_parent": cas_web_cgroup_parent,
+                    "cas_worker_cgroup_parent": cas_cgroup_parent,
                     "cas_unhealthy_workers": cas_unhealthy_workers,
                     "exiftool_procs": exiftool_procs,
                     "io_drift_ok": drift_ok,

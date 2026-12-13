@@ -63,6 +63,7 @@ def test_probe_io_drift_clean_and_regressed(tmp_path: Path) -> None:
     with mock.patch.object(sentinel, "run_cmd", return_value=(0, "TimersMonotonic={ OnBootSec=5min }\nPersistent=yes")):
         ok, issues = sentinel.probe_io_drift(
             "system.slice",
+            cas_web_cgroup_parent="system.slice",
             sys_block_dir=sys_block,
             sys_btrfs_dir=sys_btrfs,
             vm_dirty_bytes_path=vm_dirty,
@@ -70,6 +71,7 @@ def test_probe_io_drift_clean_and_regressed(tmp_path: Path) -> None:
         )
         assert ok is False
         assert "cas_core_cgroup:system.slice" in issues
+        assert "cas_web_cgroup:system.slice" in issues
         assert "vm.dirty_bytes:268435456" in issues
         assert "bdi_strict_limit:md127=0" in issues
         assert "bdi_max_ratio:btrfs:4e6aa731=100" in issues
@@ -172,49 +174,57 @@ def test_probe_cas_core_deep_respects_skip_workers(tmp_path: Path) -> None:
     skip_file = tmp_path / "skip_workers"
     skip_file.write_text("# manual pause\ncas-vector-worker\n", encoding="utf-8")
 
-    # Build minimal supervisorctl output: all expected workers RUNNING except cas-vector-worker STOPPED
-    sup_lines = []
-    for w in sentinel.CAS_EXPECTED_WORKERS:
-        status = "STOPPED" if w == "cas-vector-worker" else "RUNNING"
-        sup_lines.append(f"{w:24s} {status}   pid 123, uptime 0:10:00")
-    sup_out = "\n".join(sup_lines)
+    web_out = "\n".join(f"{w:24s} RUNNING   pid 101, uptime 0:10:00" for w in sentinel.CAS_WEB_PROGRAMS)
+    wrk_out = "\n".join(
+        f"{w:24s} {'STOPPED' if w == 'cas-vector-worker' else 'RUNNING'}   pid 123, uptime 0:10:00"
+        for w in sentinel.CAS_WORKER_PROGRAMS
+    )
 
     fake_state = mock.MagicMock(cas_workers_paused=False, last_cas_worker_restart_ts=0.0)
 
     def _fake_run_cmd(cmd, timeout_s=5):
         if cmd[:2] == ["docker", "inspect"]:
+            if cmd[-1] == "cas-web":
+                return 0, "running|healthy|calypso-interactive.slice"
             return 0, "running|healthy|cas-batch.slice"
         if cmd[:2] == ["docker", "exec"] and "status" in cmd:
-            return 3, sup_out
+            if cmd[2] == "cas-web":
+                return 0, web_out
+            return 3, wrk_out
         raise AssertionError(f"Unexpected command called (restart should be skipped): {cmd}")
 
     with mock.patch.object(sentinel, "SKIP_WORKERS_FILE", skip_file), mock.patch.object(
         sentinel, "state", fake_state
     ), mock.patch.object(sentinel, "run_cmd", side_effect=_fake_run_cmd):
-        ok, unhealthy, cgroup_parent = sentinel.probe_cas_core_deep()
+        ok, unhealthy, wrk_cg, web_cg = sentinel.probe_cas_core_deep()
         assert ok is True
         assert unhealthy == []
-        assert cgroup_parent == "cas-batch.slice"
+        assert wrk_cg == "cas-batch.slice"
+        assert web_cg == "calypso-interactive.slice"
 
-    # Without skip_workers file, STOPPED cas-vector-worker is flagged unhealthy
+    # Without skip_workers file, STOPPED cas-vector-worker is flagged unhealthy & restarted in cas-worker
     missing_skip = tmp_path / "nonexistent_skip_workers"
     calls = []
 
     def _fake_run_cmd_no_skip(cmd, timeout_s=5):
         calls.append(cmd)
         if cmd[:2] == ["docker", "inspect"]:
+            if cmd[-1] == "cas-web":
+                return 0, "running|healthy|calypso-interactive.slice"
             return 0, "running|healthy|cas-batch.slice"
         if cmd[:2] == ["docker", "exec"] and "status" in cmd:
-            return 3, sup_out
+            if cmd[2] == "cas-web":
+                return 0, web_out
+            return 3, wrk_out
         return 0, "restarted"
 
     with mock.patch.object(sentinel, "SKIP_WORKERS_FILE", missing_skip), mock.patch.object(
         sentinel, "state", fake_state
     ), mock.patch.object(sentinel, "run_cmd", side_effect=_fake_run_cmd_no_skip):
-        ok, unhealthy, _ = sentinel.probe_cas_core_deep()
+        ok, unhealthy, _, _ = sentinel.probe_cas_core_deep()
         assert ok is False
         assert unhealthy == ["cas-vector-worker:STOPPED"]
-        assert any("restart" in cmd for cmd in calls)
+        assert any("restart" in cmd and "cas-worker" in cmd and "/app/docker/cas-core/supervisord.worker.conf" in cmd for cmd in calls)
 
 
 def test_expected_immich_microservices_registered() -> None:

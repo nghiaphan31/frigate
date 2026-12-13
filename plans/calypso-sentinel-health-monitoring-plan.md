@@ -1489,6 +1489,7 @@ Suite à l'incident du 2026-12-09 (`balance_dirty_pages` + saturation RAID6 Btrf
   * **Gouvernance `WP-A.3` (conteneurs Frigate & monitoring) :** `docker-compose.calypso.yml` place `frigate` dans `cgroup_parent: calypso-rt.slice` (sans `cpus:` statique, `INV-G7`), et `gpu/monitoring/docker-compose.monitoring.yml` place les 4 services de télémétrie dans `cgroup_parent: calypso-interactive.slice` avec limites mémoire/CPU explicites et `cgroup: host` + `/sys/fs/cgroup:ro` sur `cadvisor`.
   * **Gouvernance `WP-A.4` (split Immich `api`/`microservices`) :** `gpu/calypso-sentinel` intègre `cas-immich-microservices` dans `EXPECTED_DOCKER_CONTAINERS` et `STORAGE_DEPENDENT_CONTAINERS`.
   * **Gouvernance `WP-B-BROKER.4` (sondes broker & slices) :** `probe_broker_governance()` vérifie `/run/calypso-locks` (`02775`), les 4 slices cgroup v2 (`calypso-rt`, `calypso-interactive`, `calypso-llm`, `cas-batch`), le placement des services clés et purge les baux `gpu-ledger.json` orphelins (`> 60s`).
+  * **Gouvernance `WP-C.3` (split `cas-web` / `cas-worker`) :** `gpu/calypso-sentinel` inspecte `cas-web` (`supervisord.web.conf`, `calypso-interactive.slice`) et `cas-worker` (`supervisord.worker.conf`, `cas-batch.slice`, incluant `cas-worker-rpc`), et route le coupe-circuit VRAM vers `cas-worker`.
 * **Tests unitaires :** `tests/test_calypso_sentinel_probes.py` (`pytest -q tests/test_calypso_sentinel_probes.py`).
 
 
