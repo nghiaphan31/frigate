@@ -1486,6 +1486,7 @@ Suite à l'incident du 2026-12-09 (`balance_dirty_pages` + saturation RAID6 Btrf
   * `/etc/calypso-sentinel-skip-workers` (constante `SKIP_WORKERS_FILE`) permet de suspendre certains workers `supervisord` de `cas-core` (ex. `cas-vector-worker`) sans déclencher d'auto-restart dans `probe_cas_core_deep()`.
   * `install-gpu-calypso.sh` installe désormais `gpu/calypso-sentinel`, `gpu/cas-gpu-gate.sh` et `gpu/systemd/calypso-sentinel.service` (placé dans Tier-0 `Slice=calypso-rt.slice`, `WP-A.1`) afin de préserver la reproductibilité entre le dépôt et `/usr/local/bin/`.
   * **Gouvernance `WP-A.2` (`ollama.service`) :** `gpu/systemd/ollama.service` est aligné sur `Slice=calypso-llm.slice` (`CPUWeight=150`, `IOWeight=150`, `MemoryHigh=7G`, `MemoryMax=8G`, `MemorySwapMax=1G`, synchronisé côté hôte via `/etc/systemd/system/ollama.service.d/90-governance.conf`).
+  * **Gouvernance `WP-A.3` (conteneurs Frigate & monitoring) :** `docker-compose.calypso.yml` place `frigate` dans `cgroup_parent: calypso-rt.slice` (sans `cpus:` statique, `INV-G7`), et `gpu/monitoring/docker-compose.monitoring.yml` place les 4 services de télémétrie dans `cgroup_parent: calypso-interactive.slice` avec limites mémoire/CPU explicites et `cgroup: host` + `/sys/fs/cgroup:ro` sur `cadvisor`.
 * **Tests unitaires :** `tests/test_calypso_sentinel_probes.py` (`pytest -q tests/test_calypso_sentinel_probes.py`).
 
 

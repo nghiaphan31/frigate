@@ -2,6 +2,7 @@ services:
   frigate:
     container_name: frigate
     image: ghcr.io/blakeblackshear/frigate:stable-tensorrt
+    cgroup_parent: calypso-rt.slice
     network_mode: host
     shm_size: "5120m"
     oom_score_adj: -900
