@@ -283,3 +283,26 @@ def test_probe_broker_governance_prunes_stale_leases_and_checks_slices(tmp_path:
     )
     assert ok2 is True
     assert issues2 == []
+
+
+def test_probe_broker_governance_hierarchical_systemd_slices(tmp_path: Path) -> None:
+    sentinel = _load_sentinel()
+    locks = tmp_path / "calypso-locks"
+    locks.mkdir()
+    os.chmod(locks, 0o2775)
+    cg = tmp_path / "cgroup"
+    for parent, sl in (
+        ("calypso.slice", "calypso-rt.slice"),
+        ("calypso.slice", "calypso-interactive.slice"),
+        ("calypso.slice", "calypso-llm.slice"),
+        ("cas.slice", "cas-batch.slice"),
+    ):
+        (cg / parent / sl).mkdir(parents=True)
+    ok, issues = sentinel.probe_broker_governance(
+        locks_dir=locks,
+        cgroup_root=cg,
+        proc_dir=tmp_path / "proc",
+        check_systemd=False,
+    )
+    assert ok is True
+    assert issues == []

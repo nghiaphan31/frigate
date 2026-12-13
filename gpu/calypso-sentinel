@@ -615,6 +615,22 @@ def probe_io_drift(
     return (len(issues) == 0), issues
 
 
+def resolve_slice_cgroup_dir(cgroup_root, slice_name):
+    """Resolve systemd slice cgroup v2 dir, supporting nested a.slice/a-b.slice and flat test mocks."""
+    if slice_name.endswith(".slice") and "-" in slice_name:
+        parent = slice_name.split("-", 1)[0] + ".slice"
+        nested = cgroup_root / parent / slice_name
+        if nested.exists():
+            return nested
+    flat = cgroup_root / slice_name
+    if flat.exists():
+        return flat
+    if slice_name.endswith(".slice") and "-" in slice_name:
+        parent = slice_name.split("-", 1)[0] + ".slice"
+        return cgroup_root / parent / slice_name
+    return flat
+
+
 def probe_broker_governance(
     *,
     locks_dir=Path("/run/calypso-locks"),
@@ -680,7 +696,7 @@ def probe_broker_governance(
                 issues.append(f"gpu_ledger_error:{e}")
 
     for sl in ("calypso-rt.slice", "calypso-interactive.slice", "calypso-llm.slice", "cas-batch.slice"):
-        if not (cgroup_root / sl).is_dir():
+        if not resolve_slice_cgroup_dir(cgroup_root, sl).is_dir():
             issues.append(f"slice_missing:{sl}")
 
     if check_systemd:
