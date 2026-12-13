@@ -19,6 +19,12 @@ Environment="OLLAMA_KEEP_ALIVE=5m"
 Environment="CUDA_MODULE_LOADING=LAZY"
 
 # Lower scheduling priority relative to real-time Frigate
+Slice=calypso-llm.slice
+CPUWeight=150
+IOWeight=150
+MemoryHigh=7G
+MemoryMax=8G
+MemorySwapMax=1G
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=5
