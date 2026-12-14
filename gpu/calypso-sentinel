@@ -10,6 +10,7 @@ import sys
 import time
 import json
 import socket
+import sqlite3
 import subprocess
 import urllib.request
 import urllib.error
@@ -56,6 +57,9 @@ EXPECTED_CAS_CORE_CGROUP_PARENT = os.environ.get("CALYPSO_CAS_CGROUP_PARENT", "c
 EXPECTED_CAS_WEB_CGROUP_PARENT = os.environ.get("CALYPSO_CAS_WEB_CGROUP_PARENT", "calypso-interactive.slice")
 EXPECTED_CAS_WORKER_CGROUP_PARENT = os.environ.get("CALYPSO_CAS_WORKER_CGROUP_PARENT", "cas-batch.slice")
 DRIFT_CHECK_INTERVAL_S = int(os.environ.get("CALYPSO_DRIFT_CHECK_INTERVAL_S", "300"))
+CAS_SPOOL_PROCESSING_STALE_S = int(os.environ.get("CAS_SPOOL_PROCESSING_STALE_S", "7200"))
+CALYPSO_SKIP_FILE_MAX_AGE_S = int(os.environ.get("CALYPSO_SKIP_FILE_MAX_AGE_S", "86400"))
+CALYPSO_SPOOL_FAILED_WARN_MAX = int(os.environ.get("CALYPSO_SPOOL_FAILED_WARN_MAX", "1000"))
 AGY_WRAPPERS = (
     "/usr/local/bin/agy",
     "/home/nghia-phan/.local/bin/agy",
@@ -144,6 +148,9 @@ class SentinelState:
         self.cached_drift_result = (True, [])
         self.last_agy_check_ts = 0.0
         self.cached_agy_result = (True, [])
+        self.last_spool_sla_check_ts = 0.0
+        self.cached_spool_sla_result = (True, [])
+        self.md_throttle_active = False
         # GPU fatal debounce — B1: 3 consecutive strikes required
         self.gpu_fatal_strikes    = 0
         self.last_gpu_fatal_time  = 0
@@ -708,6 +715,186 @@ def probe_broker_governance(
     return (len(issues) == 0), issues
 
 
+def probe_cas_spools_and_pauses(
+    *,
+    spool_base=Path("/srv/hot/cas_workshop/cas_state"),
+    skip_files=(SKIP_WORKERS_FILE, SKIP_CONTAINERS_FILE),
+    now_ts=None,
+):
+    """Flag expired skip files (>24h), stale spool processing/ (>2h), OOM failed/, or overflow (>1000)."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    issues = []
+
+    for sf in skip_files:
+        p = Path(sf)
+        if not p.is_file():
+            continue
+        try:
+            active_lines = [
+                ln.strip() for ln in p.read_text(encoding="utf-8", errors="replace").splitlines()
+                if ln.strip() and not ln.strip().startswith("#")
+            ]
+            if active_lines and (now - p.stat().st_mtime) > CALYPSO_SKIP_FILE_MAX_AGE_S:
+                issues.append(f"skip_file_expired:{p.name}")
+        except Exception as e:
+            issues.append(f"skip_file_err:{p.name}:{e}")
+
+    base = Path(spool_base)
+    if base.is_dir():
+        for sp_name in ("vector_spool", "visual_spool", "docling_spool"):
+            sp_dir = base / sp_name
+            proc_dir = sp_dir / "processing"
+            if proc_dir.is_dir():
+                stale_cnt = 0
+                try:
+                    with os.scandir(proc_dir) as it:
+                        for entry in it:
+                            if not entry.name.endswith(".json") or not entry.is_file(follow_symlinks=False):
+                                continue
+                            if (now - entry.stat(follow_symlinks=False).st_mtime) > CAS_SPOOL_PROCESSING_STALE_S:
+                                stale_cnt += 1
+                except OSError:
+                    pass
+                if stale_cnt > 0:
+                    issues.append(f"spool_stale_processing:{sp_name}:{stale_cnt}")
+
+            failed_dir = sp_dir / "failed"
+            if failed_dir.is_dir():
+                err_cnt = 0
+                oom_cnt = 0
+                try:
+                    with os.scandir(failed_dir) as it:
+                        for entry in it:
+                            if not entry.name.endswith(".err") or not entry.is_file(follow_symlinks=False):
+                                continue
+                            err_cnt += 1
+                            try:
+                                raw_err = Path(entry.path).read_text(encoding="utf-8", errors="ignore")
+                                if any(k in raw_err for k in ("OutOfMemoryError", "CudaOutOfMemoryError", "MemoryError")):
+                                    oom_cnt += 1
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+                if oom_cnt > 0:
+                    issues.append(f"spool_failed_oom:{sp_name}:{oom_cnt}")
+                if err_cnt > CALYPSO_SPOOL_FAILED_WARN_MAX:
+                    issues.append(f"spool_failed_overflow:{sp_name}:{err_cnt}")
+
+    return (len(issues) == 0), issues
+
+
+def probe_cas_freshness_slas(
+    *,
+    cursors_db=Path("/srv/hot/cas_indexes/cursors.sqlite"),
+    index_backup_dir=Path("/mnt/storage/vault/index_backup"),
+    now_ts=None,
+    storage_ready=None,
+):
+    """Verify read-only cursor SLAs (health<=36h, delta_sync<=6h, search_index<=6h) and backup age."""
+    now = float(now_ts) if now_ts is not None else time.time()
+    now_dt = datetime.fromtimestamp(now, tz=timezone.utc)
+    issues = []
+
+    cdb = Path(cursors_db)
+    if cdb.is_file():
+        slas = (("health_index", 36.0), ("delta_sync", 6.0), ("search_index", 6.0))
+        try:
+            conn = sqlite3.connect(f"file:{cdb}?mode=ro", uri=True, timeout=2.0)
+            try:
+                rows = dict(conn.execute("SELECT name, last_run_at FROM cursors").fetchall())
+            finally:
+                conn.close()
+            for name, max_h in slas:
+                ts_str = rows.get(name)
+                if not ts_str:
+                    issues.append(f"cursor_missing:{name}")
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(ts_str))
+                    if dt.tzinfo is None:
+                        dt = dt.replace(tzinfo=timezone.utc)
+                    age_h = (now_dt - dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+                    if age_h > max_h:
+                        issues.append(f"cursor_stale:{name}:{age_h:.1f}h")
+                except Exception:
+                    issues.append(f"cursor_bad_ts:{name}")
+        except Exception as e:
+            issues.append(f"cursors_db_error:{e}")
+
+    bdir = Path(index_backup_dir)
+    pool_ok = storage_ready if storage_ready is not None else is_storage_pool_ready()
+    if bdir.is_dir() and (bdir != Path("/mnt/storage/vault/index_backup") or pool_ok):
+        newest_mtime = None
+        try:
+            with os.scandir(bdir) as it:
+                for entry in it:
+                    if entry.name.startswith(".") or not entry.is_file(follow_symlinks=False):
+                        continue
+                    mt = entry.stat(follow_symlinks=False).st_mtime
+                    if newest_mtime is None or mt > newest_mtime:
+                        newest_mtime = mt
+            if newest_mtime is None:
+                issues.append("index_backup_empty")
+            else:
+                age_h = (now - newest_mtime) / 3600.0
+                if age_h > 36.0:
+                    issues.append(f"index_backup_stale:{age_h:.1f}h")
+        except OSError as e:
+            issues.append(f"index_backup_error:{e}")
+
+    return (len(issues) == 0), issues
+
+
+def reconcile_md_batch_io_throttle(
+    md127_sync_action,
+    *,
+    cgroup_root=Path("/sys/fs/cgroup"),
+    systemctl_runner=run_cmd,
+):
+    """Enforce root-authoritative D8 20M/10M caps during md127 sync and restore 40M/25M when idle."""
+    io_max_path = resolve_slice_cgroup_dir(Path(cgroup_root), "cas-batch.slice") / "io.max"
+    io_max_text = ""
+    if io_max_path.is_file():
+        try:
+            io_max_text = io_max_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            io_max_text = ""
+    throttled_live = ("rbps=20000000" in io_max_text) or ("rbps=20971520" in io_max_text) or state.md_throttle_active
+
+    if md127_sync_action in ("resync", "recovery", "reshape", "check"):
+        if not throttled_live:
+            rc, _ = systemctl_runner(
+                [
+                    "/usr/bin/systemctl", "set-property", "--runtime", "cas-batch.slice",
+                    "IOReadBandwidthMax=", "IOWriteBandwidthMax=",
+                    "IOReadBandwidthMax=/dev/md127 20M", "IOWriteBandwidthMax=/dev/md127 10M",
+                    "IOReadBandwidthMax=/dev/mapper/calypso_vg-storage_lv 20M",
+                    "IOWriteBandwidthMax=/dev/mapper/calypso_vg-storage_lv 10M",
+                ],
+                timeout_s=5,
+            )
+            if rc == 0:
+                state.md_throttle_active = True
+                return "applied_20M_10M"
+    elif md127_sync_action == "idle":
+        if throttled_live:
+            rc, _ = systemctl_runner(
+                [
+                    "/usr/bin/systemctl", "set-property", "--runtime", "cas-batch.slice",
+                    "IOReadBandwidthMax=", "IOWriteBandwidthMax=",
+                    "IOReadBandwidthMax=/dev/md127 40M", "IOWriteBandwidthMax=/dev/md127 25M",
+                    "IOReadBandwidthMax=/dev/mapper/calypso_vg-storage_lv 40M",
+                    "IOWriteBandwidthMax=/dev/mapper/calypso_vg-storage_lv 25M",
+                ],
+                timeout_s=5,
+            )
+            if rc == 0:
+                state.md_throttle_active = False
+                return "restored_40M_25M"
+    return "noop"
+
+
 def probe_agy_health(
     wrappers=AGY_WRAPPERS,
     users=AGY_USERS,
@@ -810,6 +997,7 @@ def probe_all_docker_containers():
 
     unhealthy = []
     stopped_to_start = []
+    paused_to_unpause = []
     for name in active_expected:
         if name not in found:
             unhealthy.append(f"{name}:missing")
@@ -817,15 +1005,21 @@ def probe_all_docker_containers():
         c_status, c_health = found[name]
         if name == "cas-immich-ml" and state.immich_ml_paused_at is not None and c_status == "paused":
             continue
-        if c_status != "running":
+        if c_status == "paused":
+            unhealthy.append(f"{name}:paused")
+            paused_to_unpause.append(name)
+        elif c_status != "running":
             unhealthy.append(f"{name}:{c_status}")
             stopped_to_start.append(name)
         elif c_health == "unhealthy":
             unhealthy.append(f"{name}:unhealthy")
 
     now = time.time()
-    if stopped_to_start and (now - state.last_container_restart_ts >= 300):
+    if (paused_to_unpause or stopped_to_start) and (now - state.last_container_restart_ts >= 300):
         storage_mounted = is_storage_pool_ready()
+        for c_name in paused_to_unpause:
+            print(f"[WARN] Auto-unpausing paused container {c_name}...", file=sys.stderr)
+            run_cmd(["docker", "unpause", c_name], timeout_s=5)
         for c_name in stopped_to_start:
             if c_name in STORAGE_DEPENDENT_CONTAINERS and not storage_mounted:
                 print(f"[WARN] Skip auto-starting {c_name}: {STORAGE_MOUNT_PATH} is not mounted or canary missing!", file=sys.stderr)
@@ -1121,6 +1315,15 @@ def main():
                 state.last_agy_check_ts = now_ts
             agy_ok, agy_issues = state.cached_agy_result
 
+            if now_ts - state.last_spool_sla_check_ts >= DRIFT_CHECK_INTERVAL_S:
+                ok_sp, sp_issues = probe_cas_spools_and_pauses()
+                ok_sla, sla_issues = probe_cas_freshness_slas()
+                state.cached_spool_sla_result = (ok_sp and ok_sla, sp_issues + sla_issues)
+                state.last_spool_sla_check_ts = now_ts
+            spools_slas_ok, spool_sla_issues = state.cached_spool_sla_result
+
+            reconcile_md_batch_io_throttle(md127_sync_action)
+
             # Frigate self-healing via frigate-stack-watchdog.service (Point 1)
             if not frigate_ok:
                 state.frigate_fail_streak += 1
@@ -1193,6 +1396,7 @@ def main():
                 or (not containers_ok)
                 or (not systemd_ok)
                 or (not ha_cross_ok)
+                or (not spools_slas_ok)
             ):
                 severity = "P2"
                 status = "DEGRADED"
@@ -1268,7 +1472,9 @@ def main():
                     "restic_last_age_hours": restic_age,
                     "ha_cross_watchdog_ok": ha_cross_ok,
                     "ha_http_ok": ha_http_ok,
-                    "ha_mqtt_ok": ha_mqtt_ok
+                    "ha_mqtt_ok": ha_mqtt_ok,
+                    "cas_spools_and_slas_ok": spools_slas_ok,
+                    "cas_spool_sla_issues": spool_sla_issues
                 }
             }
 

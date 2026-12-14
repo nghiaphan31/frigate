@@ -306,3 +306,117 @@ def test_probe_broker_governance_hierarchical_systemd_slices(tmp_path: Path) -> 
     )
     assert ok is True
     assert issues == []
+
+
+def test_probe_cas_spools_and_pauses_detects_expiry_stale_and_oom(tmp_path: Path) -> None:
+    import json
+
+    sentinel = _load_sentinel()
+    spool_base = tmp_path / "cas_state"
+    for sp in ("vector_spool", "visual_spool", "docling_spool"):
+        for sub in ("new", "processing", "failed"):
+            (spool_base / sp / sub).mkdir(parents=True, exist_ok=True)
+    skip_w = tmp_path / "skip-workers"
+    skip_w.write_text("cas-vector-worker\n", encoding="utf-8")
+    now = 2_000_000.0
+    os.utime(skip_w, (now - 90000.0, now - 90000.0))
+
+    stale_proc = spool_base / "visual_spool" / "processing" / "job1.json"
+    stale_proc.write_text("{}", encoding="utf-8")
+    os.utime(stale_proc, (now - 8000.0, now - 8000.0))
+
+    (spool_base / "vector_spool" / "failed" / "j2.err").write_text(
+        json.dumps({"error_class": "OutOfMemoryError"}), encoding="utf-8"
+    )
+
+    ok, issues = sentinel.probe_cas_spools_and_pauses(
+        spool_base=spool_base,
+        skip_files=(skip_w,),
+        now_ts=now,
+    )
+    assert ok is False
+    assert "skip_file_expired:skip-workers" in issues
+    assert "spool_stale_processing:visual_spool:1" in issues
+    assert "spool_failed_oom:vector_spool:1" in issues
+
+
+def test_probe_cas_freshness_slas_and_md_throttle_reconcile(tmp_path: Path) -> None:
+    import sqlite3
+    from datetime import datetime, timezone
+
+    sentinel = _load_sentinel()
+    cdb = tmp_path / "cursors.sqlite"
+    now = 1_797_300_000.0
+    now_dt = datetime.fromtimestamp(now, tz=timezone.utc)
+    fresh_iso = now_dt.isoformat()
+    stale_iso = datetime.fromtimestamp(now - (40 * 3600.0), tz=timezone.utc).isoformat()
+    with sqlite3.connect(str(cdb)) as conn:
+        conn.execute("CREATE TABLE cursors (name TEXT PRIMARY KEY, last_run_at TEXT, last_seen_mtime INTEGER)")
+        conn.execute("INSERT INTO cursors VALUES ('health_index', ?, 1)", (stale_iso,))
+        conn.execute("INSERT INTO cursors VALUES ('delta_sync', ?, 1)", (fresh_iso,))
+        conn.execute("INSERT INTO cursors VALUES ('search_index', ?, 1)", (fresh_iso,))
+        conn.commit()
+    bdir = tmp_path / "index_backup"
+    bdir.mkdir()
+    bfile = bdir / "search_index.db"
+    bfile.write_bytes(b"db")
+    os.utime(bfile, (now - 100.0, now - 100.0))
+
+    ok, issues = sentinel.probe_cas_freshness_slas(
+        cursors_db=cdb,
+        index_backup_dir=bdir,
+        now_ts=now,
+        storage_ready=True,
+    )
+    assert ok is False
+    assert any(i.startswith("cursor_stale:health_index:") for i in issues)
+
+    # Test root-authoritative H5 md127 throttle & release
+    cg = tmp_path / "cgroup"
+    batch_dir = cg / "cas.slice" / "cas-batch.slice"
+    batch_dir.mkdir(parents=True)
+    io_max = batch_dir / "io.max"
+    io_max.write_text("9:127 rbps=40000000 wbps=25000000\n", encoding="utf-8")
+
+    cmds: list[list[str]] = []
+
+    def fake_runner(cmd, timeout_s=5):
+        cmds.append(cmd)
+        return 0, ""
+
+    sentinel.state.md_throttle_active = False
+    assert sentinel.reconcile_md_batch_io_throttle("resync", cgroup_root=cg, systemctl_runner=fake_runner) == "applied_20M_10M"
+    assert "IOReadBandwidthMax=/dev/md127 20M" in cmds[-1]
+    assert "IOReadBandwidthMax=" in cmds[-1]
+
+    io_max.write_text("9:127 rbps=20000000 wbps=10000000\n", encoding="utf-8")
+    assert sentinel.reconcile_md_batch_io_throttle("idle", cgroup_root=cg, systemctl_runner=fake_runner) == "restored_40M_25M"
+    assert "IOReadBandwidthMax=/dev/md127 40M" in cmds[-1]
+
+
+def test_probe_all_docker_containers_unpauses_paused_container(monkeypatch) -> None:
+    sentinel = _load_sentinel()
+    calls: list[list[str]] = []
+
+    def fake_run_cmd(args, timeout_s=3):
+        calls.append(args)
+        if args[:2] == ["docker", "inspect"]:
+            lines = "\n".join(
+                f"{n}|{'paused' if n == 'cas-immich-ml' else 'running'}|healthy"
+                for n in sentinel.EXPECTED_DOCKER_CONTAINERS
+            )
+            return 0, lines
+        return 0, ""
+
+    sentinel.state.immich_ml_paused_at = None
+    sentinel.state.last_container_restart_ts = 0.0
+    monkeypatch.setattr(sentinel, "run_cmd", fake_run_cmd)
+    monkeypatch.setattr(sentinel, "is_storage_pool_ready", lambda: True)
+    monkeypatch.setattr(sentinel, "load_skip_containers", lambda: set())
+    monkeypatch.setattr(sentinel.urllib.request, "urlopen", lambda *a, **k: type("R", (), {"status": 200, "read": lambda s: b"pong", "__enter__": lambda s: s, "__exit__": lambda *a: False})())
+
+    ok, unhealthy = sentinel.probe_all_docker_containers()
+    assert ok is False
+    assert "cas-immich-ml:paused" in unhealthy
+    assert ["docker", "unpause", "cas-immich-ml"] in calls
+
