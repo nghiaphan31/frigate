@@ -529,7 +529,10 @@ cameras:
           min_score: 0.50
           mask:
             - 0.844,0.493,0.93,0.297,0.944,0.362,0.879,0.503
-            - 0.886,0.508,0.921,0.442,0.931,0.493,0.89,0.568
+            # 2026-12-15: Extended bottom edge to cover Banksy stencil on closed garage door (#88, bc=0.905,0.567)
+            - 0.882,0.508,0.924,0.442,0.935,0.495,0.915,0.578,0.886,0.578
+            # 2026-12-15: Covered BBQ black cover on terrace edge (#40, bc=0.843,0.863)
+            - 0.795,0.500,0.892,0.500,0.892,0.875,0.795,0.875
       mask:
         - 0.002,0.526,0.005,0,0.304,0,0.091,0.305,0.098,0.36,0.064,0.625
         - 0.655,-0.003,0.856,-0.003,0.856,0.26,0.779,0.136
@@ -686,9 +689,10 @@ cameras:
           # 2026-11-09: Filter raised min_area 150 -> 400 after calibration session on veranda_roof (all human silhouettes >= 3600 px²).
           # 2026-11-14: Threshold raised 0.38 -> 0.55, min_score 0.30 -> 0.45 to eliminate night IR noise/statue artefacts.
           # 2026-11-18: Calibrated from HITL CSV (15 TP, 24 FP): TP area>=5778, ratio<=1.16, conf>=0.87.
+          # 2026-12-15: Lowered min_ratio 0.25 -> 0.23 after HITL review (#51 ratio=0.26 on left frame edge).
           min_area: 2500
           max_area: 117000
-          min_ratio: 0.25
+          min_ratio: 0.23
           max_ratio: 1.35
           threshold: 0.62
           min_score: 0.50
@@ -876,12 +880,13 @@ cameras:
         person:
           # 2026-11-29: Upgraded detect to 1280x960 (from 640x480 sub-stream, 4x area) and relaxed
           # night/profile thresholds to catch fast walkers hugging the parked car or porch foliage.
+          # 2026-12-15: Raised threshold 0.55 -> 0.78, min_score 0.42 -> 0.65 (cuts night IR/rain/wall-shadow FPs 0.55-0.74; TPs >= 0.84).
           min_area: 3200
           max_area: 480000
           min_ratio: 0.22
           max_ratio: 2.00
-          threshold: 0.55
-          min_score: 0.42
+          threshold: 0.78
+          min_score: 0.65
         face:
           min_area: 0
           max_area: 480000
@@ -1251,8 +1256,10 @@ cameras:
         - 0.490,0.300,0.615,0.300,0.615,0.590,0.490,0.590
         # 2026-11-19: Palm/bamboo foliage gap between existing masks (rain/IR FP at 03:33-04:52)
         - 0.615,0.245,0.670,0.245,0.670,0.445,0.615,0.445
-        # Water puddle / reflection on veranda flat roof membrane
-        - 0.250,0.600,0.360,0.600,0.360,0.780,0.250,0.780
+        # Water puddle / reflection on veranda flat roof membrane (2026-12-15: extended y=0.78->0.92 for #128, bc=0.316,0.903)
+        - 0.250,0.600,0.360,0.600,0.360,0.920,0.250,0.920
+        # 2026-12-15: Closed black parasol against alley_side wall (#49, #54, #60, bc=0.239,0.694)
+        - 0.210,0.340,0.268,0.340,0.268,0.705,0.210,0.705
         # Veranda skylight frame and right wall corner
         - 0.665,0.450,0.735,0.450,0.735,0.720,0.665,0.720
         # Veranda flat roof bottom right corner
