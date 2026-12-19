@@ -529,7 +529,10 @@ preflight() {
         fi
         check_dir="$(dirname "$check_dir")"
     done
-    [ "$mounted" -eq 1 ] || fatal "$MEDIA_PATH is not on a mounted filesystem (check fstab / nfs)" 2
+    if [ "$mounted" -eq 0 ] && [ -f "$MEDIA_PATH/.storage_pool_ready" ]; then
+        mounted=1
+    fi
+    [ "$mounted" -eq 1 ] || fatal "$MEDIA_PATH is not on a mounted filesystem (check fstab / nfs) and canary .storage_pool_ready is missing" 2
 
     # 2. Directory exists (auto-create subfolders inside the mount, e.g. frigate_calypso)
     if [ ! -d "$MEDIA_PATH" ]; then
