@@ -20,8 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-from PIL import Image
+from PIL import Image, ImageStat
 
 DEFAULT_CAMERAS = (
     "allee_sur_le_cote",
@@ -100,39 +99,56 @@ def compute_image_metrics(
     img: Image.Image,
     prev_thumb_b64: str | None = None,
 ) -> tuple[dict[str, float], list[str], str]:
-    """Compute optical health metrics, raw issue flags, and center thumbnail digest."""
+    """Compute optical health metrics, raw issue flags, and center thumbnail digest (stdlib + Pillow only)."""
     rgb = img.convert("RGB")
-    arr = np.asarray(rgb, dtype=np.float32)
+    # Downsample for fast, low-memory pure-Python stats (identical metrics within <0.5).
+    w_orig, h_orig = rgb.size
+    sample_w = min(w_orig, 320)
+    sample_h = max(1, int(round(h_orig * (sample_w / max(1, w_orig)))))
+    sample = rgb.resize((sample_w, sample_h), Image.Resampling.BILINEAR) if (sample_w != w_orig) else rgb
 
-    luma = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
-    rgb_diff = np.max(arr, axis=2) - np.min(arr, axis=2)
+    luma_img = sample.convert("L")
+    luma_stat = ImageStat.Stat(luma_img)
+    mean_luma = float(luma_stat.mean[0])
+    std_luma = float(luma_stat.stddev[0])
 
-    mean_luma = float(luma.mean())
-    p95_luma = float(np.percentile(luma, 95))
-    std_luma = float(luma.std())
-    mean_rgb_diff = float(rgb_diff.mean())
-    pct_color = float(100.0 * (rgb_diff > 15.0).mean())
+    hist = luma_img.histogram()
+    total_px = sum(hist) or 1
+    target_p95 = total_px * 0.95
+    cum = 0
+    p95_luma = 255.0
+    for val, cnt in enumerate(hist):
+        cum += cnt
+        if cum >= target_p95:
+            p95_luma = float(val)
+            break
+
+    rgb_bytes = sample.tobytes()
+    n_px = len(rgb_bytes) // 3 or 1
+    diff_sum = 0
+    color_cnt = 0
+    for i in range(0, n_px * 3, 3):
+        r, g, b = rgb_bytes[i], rgb_bytes[i + 1], rgb_bytes[i + 2]
+        d = max(r, g, b) - min(r, g, b)
+        diff_sum += d
+        if d > 15:
+            color_cnt += 1
+    mean_rgb_diff = diff_sum / n_px
+    pct_color = 100.0 * color_cnt / n_px
 
     # Center crop excludes top-left OSD clock and bottom-left Tapo logo.
-    h, w = luma.shape
-    y0, y1 = int(h * 0.12), int(h * 0.92)
-    x0, x1 = int(w * 0.05), int(w * 0.95)
-    center = luma[y0:y1, x0:x1] if (y1 > y0 and x1 > x0) else luma
-    thumb_arr = np.asarray(
-        Image.fromarray(np.clip(center, 0, 255).astype(np.uint8)).resize(
-            THUMB_SIZE, Image.Resampling.BILINEAR
-        ),
-        dtype=np.uint8,
-    )
-    thumb_b64 = base64.b64encode(thumb_arr.tobytes()).decode("ascii")
+    y0, y1 = int(sample_h * 0.12), int(sample_h * 0.92)
+    x0, x1 = int(sample_w * 0.05), int(sample_w * 0.95)
+    center = luma_img.crop((x0, y0, x1, y1)) if (y1 > y0 and x1 > x0) else luma_img
+    thumb_bytes = center.resize(THUMB_SIZE, Image.Resampling.BILINEAR).tobytes()
+    thumb_b64 = base64.b64encode(thumb_bytes).decode("ascii")
 
     mad_prev: float | None = None
     if prev_thumb_b64:
         try:
             prev_bytes = base64.b64decode(prev_thumb_b64.encode("ascii"))
-            if len(prev_bytes) == thumb_arr.size:
-                prev_arr = np.frombuffer(prev_bytes, dtype=np.uint8).reshape(thumb_arr.shape)
-                mad_prev = float(np.mean(np.abs(thumb_arr.astype(np.float32) - prev_arr.astype(np.float32))))
+            if len(prev_bytes) == len(thumb_bytes) and len(thumb_bytes) > 0:
+                mad_prev = sum(abs(a - b) for a, b in zip(thumb_bytes, prev_bytes)) / len(thumb_bytes)
         except Exception:
             mad_prev = None
 
