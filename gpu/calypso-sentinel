@@ -471,6 +471,35 @@ def probe_failed_systemd_units():
             failed.append(parts[0])
     return failed
 
+def probe_btrfs_scrub_active():
+    """Return True while calypso-btrfs-scrub.service is active or activating on /mnt/storage."""
+    rc, out = run_cmd(
+        ["systemctl", "show", "-p", "ActiveState", "--value", "calypso-btrfs-scrub.service"],
+        timeout_s=3,
+    )
+    if rc != 0:
+        return False
+    return out.strip() in ("active", "activating")
+
+def _is_cas_health_timeout_only(unit_name, spool_sla_issues):
+    """Ignore isolated cas-health.service timeout failures while health_index SLA is green."""
+    if unit_name != "cas-health.service":
+        return False
+    health_sla_prefixes = (
+        "cursor_stale:health_index:",
+        "cursor_missing:health_index",
+        "cursor_bad_ts:health_index",
+        "cursors_db_error:",
+    )
+    if any(str(issue).startswith(health_sla_prefixes) for issue in (spool_sla_issues or ())):
+        return False
+    rc, out = run_cmd(["systemctl", "show", "-p", "Result", "--value", unit_name], timeout_s=3)
+    return rc == 0 and out.strip() == "timeout"
+
+def filter_actionable_failed_units(failed_units, spool_sla_issues=()):
+    """Filter out transient failed units that should not trigger P2 while their SLA is healthy."""
+    return [u for u in failed_units if not _is_cas_health_timeout_only(u, spool_sla_issues)]
+
 def probe_cas_core_deep():
     """
     Point 7: Deep probe of cas-web & cas-worker Docker health, CgroupParents, + all 12 supervisord programs.
@@ -1296,7 +1325,7 @@ def main():
             immich_sql_ok, immich_sql_age = probe_immich_sql_backup()
             net_nodes_ok, asus_ok, asus_age, pi_mpp_ok, pi_mpp_age = probe_network_nodes_backups()
             failed_systemd_units = probe_failed_systemd_units()
-            backups_and_timers_ok = (restic_age <= 28.0) and immich_sql_ok and net_nodes_ok and (len(failed_systemd_units) == 0)
+            btrfs_scrub_active = probe_btrfs_scrub_active()
             cas_core_ok, cas_unhealthy_workers, cas_cgroup_parent, cas_web_cgroup_parent = probe_cas_core_deep()
             containers_ok, unhealthy_containers = probe_all_docker_containers()
             systemd_ok, unhealthy_services = probe_systemd_services()
@@ -1321,6 +1350,9 @@ def main():
                 state.cached_spool_sla_result = (ok_sp and ok_sla, sp_issues + sla_issues)
                 state.last_spool_sla_check_ts = now_ts
             spools_slas_ok, spool_sla_issues = state.cached_spool_sla_result
+            actionable_failed_units = filter_actionable_failed_units(failed_systemd_units, spool_sla_issues)
+            suppressed_failed_units = [u for u in failed_systemd_units if u not in actionable_failed_units]
+            backups_and_timers_ok = (restic_age <= 28.0) and immich_sql_ok and net_nodes_ok and (len(actionable_failed_units) == 0)
 
             reconcile_md_batch_io_throttle(md127_sync_action)
 
@@ -1390,7 +1422,7 @@ def main():
                 or (not valkey_ok)
                 or (restic_age > 28.0)
                 or (not immich_sql_ok)
-                or (len(failed_systemd_units) > 0)
+                or (len(actionable_failed_units) > 0)
                 or (cas_wal_mb > 256.0)
                 or (not cas_core_ok)
                 or (not containers_ok)
@@ -1428,6 +1460,7 @@ def main():
                     "smart_healthy": smart_ok,
                     "md127_degraded": md127_degraded,
                     "md127_sync_action": md127_sync_action,
+                    "btrfs_scrub_active": btrfs_scrub_active,
                     "storage_video_online": nfs_ok,
                     "nfs_video_online": nfs_ok,
                     "nfs_rtt_ms": nfs_rtt
@@ -1466,6 +1499,7 @@ def main():
                     "pi_mpp_backup_ok": pi_mpp_ok,
                     "pi_mpp_backup_age_hours": pi_mpp_age,
                     "failed_systemd_units": failed_systemd_units,
+                    "suppressed_failed_systemd_units": suppressed_failed_units,
                     "cas_wal_size_mb": cas_wal_mb,
                     "postgres_ok": pg_ok,
                     "valkey_bgsave_ok": valkey_ok,

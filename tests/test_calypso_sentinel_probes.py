@@ -420,3 +420,54 @@ def test_probe_all_docker_containers_unpauses_paused_container(monkeypatch) -> N
     assert "cas-immich-ml:paused" in unhealthy
     assert ["docker", "unpause", "cas-immich-ml"] in calls
 
+
+def test_probe_btrfs_scrub_active_states() -> None:
+    sentinel = _load_sentinel()
+    for state_val, expected in (
+        ("activating", True),
+        ("active", True),
+        ("inactive", False),
+        ("failed", False),
+    ):
+        with mock.patch.object(sentinel, "run_cmd", return_value=(0, f"{state_val}\n")):
+            assert sentinel.probe_btrfs_scrub_active() is expected
+    with mock.patch.object(sentinel, "run_cmd", return_value=(1, "")):
+        assert sentinel.probe_btrfs_scrub_active() is False
+
+
+def test_filter_actionable_failed_units_cas_health_timeout_policy() -> None:
+    sentinel = _load_sentinel()
+
+    def _result_map(mapping):
+        def _fake(cmd, timeout_s=3):
+            unit = cmd[-1]
+            return 0, f"{mapping.get(unit, 'exit-code')}\n"
+        return _fake
+
+    # Suppress isolated cas-health timeout when health_index SLA is healthy
+    with mock.patch.object(sentinel, "run_cmd", side_effect=_result_map({"cas-health.service": "timeout"})):
+        assert sentinel.filter_actionable_failed_units(["cas-health.service"], []) == []
+        assert sentinel.filter_actionable_failed_units(
+            ["cas-health.service"], ["cursor_stale:delta_sync:8.0h"]
+        ) == []
+
+    # Do NOT suppress cas-health timeout when health_index SLA is broken or DB errored
+    with mock.patch.object(sentinel, "run_cmd", side_effect=_result_map({"cas-health.service": "timeout"})):
+        for issue in (
+            "cursor_stale:health_index:40.0h",
+            "cursor_missing:health_index",
+            "cursor_bad_ts:health_index",
+            "cursors_db_error:locked",
+        ):
+            assert sentinel.filter_actionable_failed_units(["cas-health.service"], [issue]) == ["cas-health.service"]
+
+    # Do NOT suppress non-timeout cas-health failure or timeouts on other units
+    with mock.patch.object(
+        sentinel,
+        "run_cmd",
+        side_effect=_result_map({"cas-health.service": "exit-code", "other.service": "timeout"}),
+    ):
+        assert sentinel.filter_actionable_failed_units(["cas-health.service"], []) == ["cas-health.service"]
+        assert sentinel.filter_actionable_failed_units(["other.service"], []) == ["other.service"]
+
+
