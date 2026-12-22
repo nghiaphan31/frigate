@@ -38,6 +38,8 @@ STORAGE_DEPENDENT_CONTAINERS = {
 SKIP_CONTAINERS_FILE = Path("/etc/calypso-sentinel-skip-containers")
 SKIP_WORKERS_FILE = Path("/etc/calypso-sentinel-skip-workers")
 REBOOT_HISTORY_FILE = Path("/var/lib/calypso-watchdog/gpu_reboot_history")
+CAMERA_HEALTH_STATE_FILE = Path(os.environ.get("CAMERA_HEALTH_STATE_FILE", "/var/lib/calypso-watchdog/camera_health.json"))
+CAMERA_HEALTH_MAX_AGE_S = int(os.environ.get("CAMERA_HEALTH_MAX_AGE_S", "900"))
 RESTIC_STATUS_FILE  = Path("/home/nghia-phan/restic/status.json")
 RESTIC_LOCK_FILE    = Path("/tmp/restic_calypso_backup.lock")
 IMMICH_SQL_STATUS_FILE = Path("/mnt/storage/backups/hosts/calypso/immich_sql/status.json")
@@ -373,6 +375,35 @@ def probe_frigate():
             return (pid > 0 and uptime > 0)
     except Exception:
         return False
+
+def probe_camera_health(state_file=CAMERA_HEALTH_STATE_FILE, max_age_s=CAMERA_HEALTH_MAX_AGE_S, now_ts=None):
+    """Read camera-health-probe.py output without importing Pillow/numpy inside calypso-rt.slice."""
+    path = Path(state_file)
+    if not path.exists():
+        return {"deployed": False, "ok": True, "mode": "unconfigured", "degraded_cameras": [], "age_s": None, "issues": []}
+    now = time.time() if now_ts is None else now_ts
+    try:
+        age_s = round(max(0.0, now - path.stat().st_mtime), 1)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return {"deployed": True, "ok": False, "mode": "unknown", "degraded_cameras": [], "age_s": age_s, "issues": ["invalid_json"]}
+        mode = str(data.get("mode", "observe"))
+        degraded = list(data.get("degraded_cameras", []) or [])
+        issues = []
+        if age_s > max_age_s:
+            issues.append(f"camera_health_stale:{int(age_s)}s")
+        for cam in degraded:
+            issues.append(f"camera_degraded:{cam}")
+        return {
+            "deployed": True,
+            "ok": len(issues) == 0,
+            "mode": mode,
+            "degraded_cameras": degraded,
+            "age_s": age_s,
+            "issues": issues,
+        }
+    except Exception as e:
+        return {"deployed": True, "ok": False, "mode": "unknown", "degraded_cameras": [], "age_s": None, "issues": [f"read_error:{e}"]}
 
 def probe_cas_sqlite_wal():
     if not CAS_WAL_DIR.exists():
@@ -1273,6 +1304,8 @@ def publish_ha_discovery():
         ("binary_sensor",   "systemd_services_ok",  "Systemd Services Status",  "{{ 'ON' if value_json.workloads.systemd_services_ok else 'OFF' }}",    None,  "running",      "mdi:cog-Sync"),
         ("binary_sensor",   "backups_and_timers_ok","Backups & Timers Status",  "{{ 'ON' if value_json.workloads.backups_and_timers_ok else 'OFF' }}",  None,  "running",      "mdi:database-check"),
         ("binary_sensor",   "ha_cross_watchdog",    "HA Cross Watchdog",        "{{ 'ON' if value_json.workloads.ha_cross_watchdog_ok else 'OFF' }}",   None,  "connectivity", "mdi:home-assistant"),
+        ("binary_sensor",   "cameras_health_ok",    "Cameras Health Status",    "{{ 'ON' if value_json.workloads.camera_health_ok else 'OFF' }}",       None,  "connectivity", "mdi:cctv"),
+        ("sensor",          "cameras_degraded_count","Cameras Degraded Count",  "{{ value_json.workloads.camera_health_degraded_count }}",              None,  None,           "mdi:camera-off"),
     ]
 
     for comp, obj_id, name, val_tpl, unit, dev_cls, icon in sensors:
@@ -1319,6 +1352,7 @@ def main():
             soft_xids, fatal_xids = probe_xid()
             nfs_ok, nfs_rtt, md127_degraded, md127_sync_action = probe_nfs()
             frigate_ok = probe_frigate()
+            cam_health = probe_camera_health()
             cas_wal_mb = probe_cas_sqlite_wal()
             pg_ok, valkey_ok = probe_immich_databases()
             restic_age = probe_restic()
@@ -1429,6 +1463,7 @@ def main():
                 or (not systemd_ok)
                 or (not ha_cross_ok)
                 or (not spools_slas_ok)
+                or (not cam_health["ok"])
             ):
                 severity = "P2"
                 status = "DEGRADED"
@@ -1508,7 +1543,14 @@ def main():
                     "ha_http_ok": ha_http_ok,
                     "ha_mqtt_ok": ha_mqtt_ok,
                     "cas_spools_and_slas_ok": spools_slas_ok,
-                    "cas_spool_sla_issues": spool_sla_issues
+                    "cas_spool_sla_issues": spool_sla_issues,
+                    "camera_health_deployed": cam_health["deployed"],
+                    "camera_health_ok": cam_health["ok"],
+                    "camera_health_mode": cam_health["mode"],
+                    "camera_health_age_s": cam_health["age_s"],
+                    "camera_health_degraded_count": len(cam_health["degraded_cameras"]),
+                    "camera_health_degraded_cameras": cam_health["degraded_cameras"],
+                    "camera_health_issues": cam_health["issues"]
                 }
             }
 

@@ -471,3 +471,36 @@ def test_filter_actionable_failed_units_cas_health_timeout_policy() -> None:
         assert sentinel.filter_actionable_failed_units(["other.service"], []) == ["other.service"]
 
 
+def test_probe_camera_health_states(tmp_path: Path) -> None:
+    sentinel = _load_sentinel()
+    state_file = tmp_path / "camera_health.json"
+
+    # Not deployed yet -> ok=True, deployed=False (no false P2 during rollout)
+    res_missing = sentinel.probe_camera_health(state_file=state_file, max_age_s=900, now_ts=1000.0)
+    assert res_missing["deployed"] is False
+    assert res_missing["ok"] is True
+
+    # Fresh & healthy
+    state_file.write_text('{"mode":"observe","degraded_cameras":[]}\n', encoding="utf-8")
+    os.utime(state_file, (900.0, 900.0))
+    res_ok = sentinel.probe_camera_health(state_file=state_file, max_age_s=900, now_ts=1000.0)
+    assert res_ok["deployed"] is True
+    assert res_ok["ok"] is True
+    assert res_ok["mode"] == "observe"
+
+    # Degraded camera
+    state_file.write_text('{"mode":"remediate","degraded_cameras":["cuisine"]}\n', encoding="utf-8")
+    os.utime(state_file, (900.0, 900.0))
+    res_deg = sentinel.probe_camera_health(state_file=state_file, max_age_s=900, now_ts=1000.0)
+    assert res_deg["ok"] is False
+    assert res_deg["mode"] == "remediate"
+    assert "camera_degraded:cuisine" in res_deg["issues"]
+
+    # Stale state file
+    state_file.write_text('{"mode":"observe","degraded_cameras":[]}\n', encoding="utf-8")
+    os.utime(state_file, (0.0, 0.0))
+    res_stale = sentinel.probe_camera_health(state_file=state_file, max_age_s=900, now_ts=2000.0)
+    assert res_stale["ok"] is False
+    assert any(i.startswith("camera_health_stale:") for i in res_stale["issues"])
+
+

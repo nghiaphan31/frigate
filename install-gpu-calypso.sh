@@ -36,6 +36,7 @@ install -m 0755 -o root -g root "$GPU_DIR/gpu-watchdog.sh" /usr/local/bin/gpu-wa
 install -m 0755 -o root -g root "$GPU_DIR/gpu-usage-logger.sh" /usr/local/bin/gpu-usage-logger.sh
 install -m 0755 -o root -g root "$GPU_DIR/gpu-throttle.sh" /usr/local/bin/gpu-throttle.sh
 install -m 0755 -o root -g root "$GPU_DIR/calypso-sentinel" /usr/local/bin/calypso-sentinel
+install -m 0755 -o root -g root "$GPU_DIR/camera-health-probe.py" /usr/local/bin/camera-health-probe.py
 install -m 0755 -o root -g root "$GPU_DIR/cas-gpu-gate.sh" /usr/local/bin/cas-gpu-gate.sh
 echo "  -> scripts installed in /usr/local/bin"
 
@@ -49,6 +50,8 @@ install -m 0644 -o root -g root "$GPU_DIR/systemd/cas-core.service" /etc/systemd
 install -m 0644 -o root -g root "$GPU_DIR/systemd/cas-core.timer" /etc/systemd/system/cas-core.timer
 install -m 0644 -o root -g root "$GPU_DIR/systemd/demucs.service" /etc/systemd/system/demucs.service
 install -m 0644 -o root -g root "$GPU_DIR/systemd/calypso-sentinel.service" /etc/systemd/system/calypso-sentinel.service
+install -m 0644 -o root -g root "$GPU_DIR/systemd/camera-health.service" /etc/systemd/system/camera-health.service
+install -m 0644 -o root -g root "$GPU_DIR/systemd/camera-health.timer" /etc/systemd/system/camera-health.timer
 echo "  -> systemd units installed"
 
 # 5. Logrotate & log files
@@ -67,7 +70,8 @@ echo "  -> default target is now $(systemctl get-default)"
 echo "=== Step 7/7: Reload systemd and enable gpu-watchdog.timer ==="
 systemctl daemon-reload
 systemctl enable --now gpu-watchdog.timer
-echo "  -> gpu-watchdog.timer enabled and started"
+systemctl enable --now camera-health.timer
+echo "  -> gpu-watchdog.timer and camera-health.timer enabled and started"
 
 echo
 echo "=== INSTALL COMPLETE ==="
