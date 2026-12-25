@@ -1256,8 +1256,8 @@ cameras:
         - 0.490,0.300,0.615,0.300,0.615,0.590,0.490,0.590
         # 2026-11-19: Palm/bamboo foliage gap between existing masks (rain/IR FP at 03:33-04:52)
         - 0.615,0.245,0.670,0.245,0.670,0.445,0.615,0.445
-        # Water puddle / reflection on veranda flat roof membrane (2026-12-15: extended y=0.78->0.92 for #128, bc=0.316,0.903)
-        - 0.250,0.600,0.360,0.600,0.360,0.920,0.250,0.920
+        # Water puddle / reflection on veranda flat roof membrane (2026-12-15: extended y=0.78->0.92 for #128, bc=0.316,0.903; 2026-12-25: extended y=0.92->1.00 for FP 1798200075.58361-ay8o10, bc=0.310,0.998)
+        - 0.250,0.600,0.360,0.600,0.360,1.000,0.250,1.000
         # 2026-12-15: Closed black parasol against alley_side wall (#49, #54, #60, bc=0.239,0.694)
         - 0.210,0.340,0.268,0.340,0.268,0.705,0.210,0.705
         # Veranda skylight frame and right wall corner
